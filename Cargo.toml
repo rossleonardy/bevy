@@ -804,6 +804,7 @@ serde_json = "1.0.140"
 bytemuck = "1"
 # The following explicit dependencies are needed for proc macros to work inside of examples as they are part of the bevy crate itself.
 bevy_animation = { path = "crates/bevy_animation", version = "0.20.0-dev", default-features = false }
+bevy_animation2 = { path = "crates/bevy_animation2", version = "0.20.0-dev", features = ["bevy_mesh"] }
 bevy_asset = { path = "crates/bevy_asset", version = "0.20.0-dev", default-features = false }
 bevy_ecs = { path = "crates/bevy_ecs", version = "0.20.0-dev", default-features = false }
 bevy_extract = { path = "crates/bevy_extract", version = "0.20.0-dev", default-features = false }
@@ -5982,3 +5983,40 @@ name = "Clipboard"
 description = "Demonstrates reading and writing text and images with the system clipboard"
 category = "Usage"
 wasm = true
+
+[[example]]
+name = "animated_transform2"
+path = "examples/animation2/animated_transform2.rs"
+doc-scrape-examples = false
+
+[[example]]
+name = "animation_events2"
+path = "examples/animation2/animation_events2.rs"
+doc-scrape-examples = false
+
+[[example]]
+name = "animated_ui2"
+path = "examples/animation2/animated_ui2.rs"
+doc-scrape-examples = false
+
+[[example]]
+name = "blend_graph2"
+path = "examples/animation2/blend_graph2.rs"
+doc-scrape-examples = false
+
+[[example]]
+name = "animation_masks2"
+path = "examples/animation2/animation_masks2.rs"
+doc-scrape-examples = false
+
+[[example]]
+name = "animated_mesh_events2"
+path = "examples/animation2/animated_mesh_events2.rs"
+doc-scrape-examples = false
+
+[[example]]
+name = "morph_targets2"
+path = "examples/animation2/morph_targets2.rs"
+doc-scrape-examples = false
+
+
