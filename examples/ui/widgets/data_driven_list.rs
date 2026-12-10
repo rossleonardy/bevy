@@ -5,8 +5,8 @@ use core::cmp::Ordering;
 use bevy::{
     prelude::*,
     ui::diff::{
-        apply_diff, filter_with_res, from_resource, run_diff, sort_with_res, DiffData, DiffFilter,
-        DiffItem, DiffOp, DiffOutput, DiffPlan, DiffSlot, DiffSort,
+        apply_diff, filter_with_res, from_resource, run_diff, sort_with_res, tap, DiffData,
+        DiffFilter, DiffItem, DiffOp, DiffOutput, DiffPlan, DiffSlot, DiffSort,
     },
 };
 
@@ -27,7 +27,7 @@ fn main() {
                 .pipe(filter_with_res::<Leaderboard, _>())
                 .pipe(sort_with_res::<Leaderboard, _>())
                 .pipe(run_diff)
-                .pipe(inspect_diff)
+                .pipe(tap(inspect_diff))
                 .pipe(apply_diff::<LeaderboardSlot, _, _, _>(player_row))
                 .after(advance_year),
         );
@@ -209,9 +209,9 @@ struct DiffHudText;
 struct Pinned;
 
 fn inspect_diff(
-    In(output): In<DiffOutput<Player>>,
+    InRef(output): InRef<DiffOutput<Player>>,
     mut hud: Query<&mut Text, With<DiffHudText>>,
-) -> DiffOutput<Player> {
+) {
     if let DiffPlan::Edit(ref ops) = output.plan {
         let (mut ins, mut rem, mut upd, mut mov) = (0, 0, 0, 0);
         for op in ops {
@@ -228,7 +228,6 @@ fn inspect_diff(
             );
         }
     }
-    output
 }
 
 #[derive(Component, Default, Clone)]

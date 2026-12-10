@@ -35,6 +35,8 @@ pub const MAX_LISTED_TARGETS: usize = 10;
 pub struct ObserverRecord {
     /// The observer entity.
     pub entity: Entity,
+    /// Whose observer this is.
+    pub origin: ObserverOrigin,
     /// The short name of the observer's system, keeping the function a closure is in.
     pub system: Option<String>,
     /// The short names of the events the observer watches.
@@ -80,12 +82,16 @@ fn records(
     let priorities = world.get_resource::<LabelResolutionRegistry>();
     query
         .iter(world)
-        .filter(|(entity, observer)| keep(origin(world, names, *entity, observer)))
-        .map(|(entity, observer)| {
+        .filter_map(|(entity, observer)| {
+            let origin = origin(world, names, entity, observer);
+            keep(origin).then_some((entity, observer, origin))
+        })
+        .map(|(entity, observer, origin)| {
             let descriptor = observer.descriptor();
             let live: Vec<Entity> = live_targets(world, observer).collect();
             ObserverRecord {
                 entity,
+                origin,
                 system: names.then(|| system_short_name(&observer.system_name())),
                 events: descriptor
                     .event_keys()

@@ -4,6 +4,7 @@ use bevy_ecs::{
     component::Mutable,
     prelude::*,
     query::{QueryFilter, QueryItem, ReadOnlyQueryData},
+    system::{Adapt, IntoAdapterSystem, RunSystemError},
 };
 use core::{cmp::Ordering, ops::Range};
 
@@ -164,6 +165,19 @@ where
     })
 }
 
+pub fn filter_with_component<C, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    C: Component + DiffFilter<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>, query: Query<&C>| {
+        if let Some(filter) = query.iter().next() {
+            list.retain(|item| filter.matches(item));
+        }
+        list
+    })
+}
+
 pub fn reject<T>(
     mut predicate: impl FnMut(&T) -> bool + Send + Sync + 'static,
 ) -> impl System<In = In<Vec<T>>, Out = Vec<T>>
@@ -183,6 +197,19 @@ where
 {
     IntoSystem::into_system(move |In(mut list): In<Vec<T>>, res: Res<R>| {
         list.retain(|item| !res.matches(item));
+        list
+    })
+}
+
+pub fn reject_with_component<C, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    C: Component + DiffFilter<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>, query: Query<&C>| {
+        if let Some(filter) = query.iter().next() {
+            list.retain(|item| !filter.matches(item));
+        }
         list
     })
 }
@@ -219,6 +246,19 @@ where
 {
     IntoSystem::into_system(move |In(mut list): In<Vec<T>>, res: Res<R>| {
         list.sort_by(|a, b| res.compare(a, b));
+        list
+    })
+}
+
+pub fn sort_with_component<C, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    C: Component + DiffSort<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>, query: Query<&C>| {
+        if let Some(sort) = query.iter().next() {
+            list.sort_by(|a, b| sort.compare(a, b));
+        }
         list
     })
 }
@@ -342,6 +382,35 @@ where
         f(&value);
         value
     })
+}
+
+struct TapAdapter;
+
+impl<S, T> Adapt<S> for TapAdapter
+where
+    S: System<In = InRef<'static, T>, Out = ()>,
+    T: 'static,
+{
+    type In = In<T>;
+    type Out = T;
+
+    fn adapt(
+        &mut self,
+        input: T,
+        run_system: impl FnOnce(&T) -> Result<(), RunSystemError>,
+    ) -> Result<T, RunSystemError> {
+        run_system(&input)?;
+        Ok(input)
+    }
+}
+
+pub fn tap<T, M>(
+    system: impl IntoSystem<InRef<'static, T>, (), M>,
+) -> impl System<In = In<T>, Out = T>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(IntoAdapterSystem::new(TapAdapter, system))
 }
 
 // --- Tree Operators ---
@@ -704,5 +773,87 @@ mod tests {
 
         app.update();
         assert_eq!(app.world().resource::<Output>().0, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn component_filter_sort_and_tap_operators() {
+        #[derive(Component)]
+        struct CompFilter {
+            min: u32,
+        }
+        impl DiffFilter<u32> for CompFilter {
+            fn matches(&self, item: &u32) -> bool {
+                *item >= self.min
+            }
+        }
+
+        #[derive(Component)]
+        struct CompReject(u32);
+        impl DiffFilter<u32> for CompReject {
+            fn matches(&self, item: &u32) -> bool {
+                *item == self.0
+            }
+        }
+
+        #[derive(Component)]
+        struct CompSortDesc;
+        impl DiffSort<u32> for CompSortDesc {
+            fn compare(&self, a: &u32, b: &u32) -> Ordering {
+                b.cmp(a)
+            }
+        }
+
+        #[derive(Resource, Default)]
+        struct ResTapLog {
+            before: usize,
+            after: usize,
+        }
+
+        #[derive(Component, Default)]
+        struct CompTapLog {
+            after_filter: usize,
+        }
+
+        #[derive(Resource)]
+        struct Source(Vec<u32>);
+
+        #[derive(Resource, Default)]
+        struct Out(Vec<u32>);
+
+        let mut app = App::new();
+        app.insert_resource(Source(vec![10, 30, 20, 40, 50]))
+            .init_resource::<ResTapLog>()
+            .init_resource::<Out>()
+            .add_systems(
+                Update,
+                from_resource(|s: &Source| s.0.clone())
+                    .pipe(tap(|InRef(list): InRef<Vec<u32>>, mut log: ResMut<ResTapLog>| {
+                        log.before = list.len();
+                    }))
+                    .pipe(filter_with_component::<CompFilter, _>())
+                    .pipe(reject_with_component::<CompReject, _>())
+                    .pipe(tap(|InRef(list): InRef<Vec<u32>>, mut q: Query<&mut CompTapLog>| {
+                        for mut log in &mut q {
+                            log.after_filter = list.len();
+                        }
+                    }))
+                    .pipe(sort_with_component::<CompSortDesc, _>())
+                    .pipe(tap(|InRef(list): InRef<Vec<u32>>, mut log: ResMut<ResTapLog>| {
+                        log.after = list.len();
+                    }))
+                    .pipe(|In(v): In<Vec<u32>>, mut out: ResMut<Out>| out.0 = v),
+            );
+
+        let log_entity = app
+            .world_mut()
+            .spawn((CompFilter { min: 20 }, CompReject(40), CompSortDesc, CompTapLog::default()))
+            .id();
+
+        app.update();
+
+        assert_eq!(app.world().resource::<Out>().0, vec![50, 30, 20]);
+        assert_eq!(app.world().resource::<ResTapLog>().before, 5);
+        assert_eq!(app.world().resource::<ResTapLog>().after, 3);
+        assert_eq!(app.world().get::<CompTapLog>(log_entity).unwrap().after_filter, 3);
     }
 }

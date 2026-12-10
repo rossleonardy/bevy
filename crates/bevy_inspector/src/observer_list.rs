@@ -17,6 +17,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use core::{cmp::Ordering, ops::Range};
 
 use bevy_app::{App, Plugin, PostUpdate, Propagate, PropagateOver};
 use bevy_camera::visibility::VisibilitySystems;
@@ -27,13 +28,13 @@ use bevy_ecs::{
     event::EntityEvent,
     hierarchy::{ChildOf, Children},
     observer::On,
-    query::{Added, With},
+    query::{Added, Changed, With},
     reflect::ReflectComponent,
     schedule::{
-        common_conditions::{any_match_filter, resource_changed},
+        common_conditions::{any_component_removed, any_match_filter, resource_changed},
         IntoScheduleConfigs, SystemCondition,
     },
-    system::{IntoSystem, Query, Res, ResMut},
+    system::{In, InRef, IntoSystem, Query, Res, ResMut},
     template::template,
     world::World,
 };
@@ -49,17 +50,21 @@ use bevy_feathers::{
     tokens,
 };
 use bevy_fuzzy::FuzzyPattern;
-use bevy_log::warn;
-use bevy_platform::collections::HashMap;
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
-use bevy_scene::{bsn, bsn_list, on, Scene, WorldSceneExt};
+use bevy_scene::{bsn, bsn_list, on, Scene};
 use bevy_text::{
     EditableText, FontSize, FontSourceTemplate, FontWeight, LineBreak, Placeholder, TextEditChange,
     TextFont, TextLayout,
 };
+use bevy_time::{Real, Time};
 use bevy_ui::{
-    percent, px, widget::Text, AlignItems, Checked, Display, FlexDirection, FlexWrap, Node, UiRect,
-    UiSystems,
+    diff::{
+        apply_diff, filter_with_component, run_diff, sort, tap, window, DiffData, DiffFilter,
+        DiffItem, DiffRange, DiffSlot,
+    },
+    percent, px,
+    widget::Text,
+    AlignItems, Checked, Display, FlexDirection, FlexWrap, Node, UiRect, UiSystems,
 };
 use bevy_ui_widgets::{
     checkbox_self_update, tree_view_self_update, DockSystems, SelectedTreeItem, ValueChange,
@@ -67,7 +72,7 @@ use bevy_ui_widgets::{
 use bevy_utils::DebugName;
 
 use crate::{
-    entity_tree::{row_label, rows_container, write_label, InspectorRowLabel, FILTER_ICON},
+    entity_tree::{row_label, write_label, InspectorRowLabel, FILTER_ICON},
     observers::{observer_records, ObserverOrigin, ObserverRecord},
     overlay::{InspectorPanel, InspectorPanelAppExt, InspectorPanelPlacement, InspectorPanels},
     panel_visible, sync_when_shown, InspectableEntity, InspectorPlugin, InspectorSelection,
@@ -98,13 +103,38 @@ impl Default for InspectorObserverList {
     }
 }
 
-/// A row of the observer list, and the observer entity it displays.
-#[derive(Component, Debug, Clone, Reflect)]
-#[reflect(Component, Debug, Clone)]
-pub struct InspectorObserverRow {
+impl DiffRange for InspectorObserverList {
+    fn range(&self, len: usize) -> Range<usize> {
+        0..self.max_rows.min(len)
+    }
+}
+
+/// Data displayed by a row of the observer list.
+#[derive(Debug, Clone, PartialEq, Eq, Reflect)]
+#[reflect(Debug, Clone, PartialEq)]
+pub struct ObserverRowData {
     /// The observer entity in the local world.
     pub observer: Entity,
+    /// The system name label and matched filter highlight indices.
+    pub system: InspectorRowLabel,
+    /// The detail summary label and matched filter highlight indices.
+    pub detail: InspectorRowLabel,
 }
+
+impl DiffItem for ObserverRowData {
+    type Id = Entity;
+
+    fn id(&self) -> &Self::Id {
+        &self.observer
+    }
+
+    fn content_eq(&self, other: &Self) -> bool {
+        self.system == other.system && self.detail == other.detail
+    }
+}
+
+/// A row of the observer list, holding its [`ObserverRowData`].
+pub type InspectorObserverRow = DiffData<ObserverRowData>;
 
 /// The query and engine setting that filter an observer list.
 #[derive(Component, Debug, Clone, PartialEq, Eq, Reflect)]
@@ -125,6 +155,18 @@ impl Default for ObserverListFilter {
     }
 }
 
+impl DiffFilter<ObserverRecord> for ObserverListFilter {
+    fn matches(&self, record: &ObserverRecord) -> bool {
+        !(self.hide_engine && record.origin == ObserverOrigin::Engine)
+    }
+}
+
+/// Anchor slot inside [`InspectorObserverList`] where diff-managed observer rows are spliced.
+#[derive(Component, Debug, Default, Clone, Copy, Reflect)]
+#[reflect(Component, Debug, Default, Clone)]
+#[require(DiffSlot)]
+pub struct ObserverListSlot;
+
 #[derive(Component, Default, Clone)]
 struct ObserverListFilterInput;
 
@@ -132,7 +174,12 @@ struct ObserverListFilterInput;
 struct ObserverListEngineToggle;
 
 #[derive(Component, Default, Clone)]
-struct ObserverListCount;
+struct ObserverListCount {
+    total: usize,
+    after_engine: usize,
+    matched: usize,
+    listed: usize,
+}
 
 #[derive(Component, Default, Clone)]
 struct ObserverListNote;
@@ -168,10 +215,58 @@ impl Plugin for InspectorObserversPlugin {
                 (
                     panel_visible::<InspectorObserverList>
                         .pipe(sync_when_shown::<InspectorObserverList>),
-                    sync_observer_list.run_if(panel_visible::<InspectorObserverList>),
+                    tick_observer_list_sync.run_if(panel_visible::<InspectorObserverList>),
+                    (
+                        read_observers
+                            .pipe(tap(
+                                |InRef(list): InRef<Vec<ObserverRecord>>,
+                                 mut counts: Query<&mut ObserverListCount>| {
+                                    for mut count in &mut counts {
+                                        count.total = list.len();
+                                    }
+                                },
+                            ))
+                            .pipe(filter_with_component::<ObserverListFilter, _>())
+                            .pipe(tap(
+                                |InRef(list): InRef<Vec<ObserverRecord>>,
+                                 mut counts: Query<&mut ObserverListCount>| {
+                                    for mut count in &mut counts {
+                                        count.after_engine = list.len();
+                                    }
+                                },
+                            ))
+                            .pipe(sort(compare_observers))
+                            .pipe(match_observer_query)
+                            .pipe(tap(
+                                |InRef(list): InRef<Vec<ObserverRowData>>,
+                                 mut counts: Query<&mut ObserverListCount>| {
+                                    for mut count in &mut counts {
+                                        count.matched = list.len();
+                                    }
+                                },
+                            ))
+                            .pipe(window::<InspectorObserverList, _>())
+                            .pipe(tap(
+                                |InRef(list): InRef<Vec<ObserverRowData>>,
+                                 mut counts: Query<&mut ObserverListCount>| {
+                                    for mut count in &mut counts {
+                                        count.listed = list.len();
+                                    }
+                                },
+                            ))
+                            .pipe(run_diff)
+                            .pipe(apply_diff::<ObserverListSlot, _, _, _>(observer_row)),
+                        sync_observer_row_labels,
+                        sync_observer_list_count,
+                    )
+                        .chain()
+                        .run_if(panel_visible::<InspectorObserverList>)
+                        .run_if(observer_list_due),
+                    sync_observer_list_note.run_if(panel_visible::<InspectorObserverList>),
                     show_selection_in_observer_list.run_if(
                         resource_changed::<InspectorSelection>
-                            .or_eager(any_match_filter::<Added<InspectorObserverRow>>),
+                            .or_eager(any_match_filter::<Added<InspectorObserverRow>>)
+                            .or_eager(any_component_removed::<InspectorObserverRow>),
                     ),
                 )
                     .chain()
@@ -256,7 +351,11 @@ pub fn observer_list_body() -> impl Scene {
             }
             --
             InspectorObserverList
-            @FeathersTreeView
+            @FeathersTreeView {
+                @rows: bsn_list! {
+                    ObserverListSlot
+                },
+            }
             Node {
                 flex_grow: 1.0,
                 min_height: px(0),
@@ -348,72 +447,102 @@ fn show_selection_in_observer_list(
     }
 }
 
-/// Adds, removes and rewrites the rows of the observer list so that they match the observers of
-/// the local world and the list's filter.
-///
-/// The list stays empty unless [`InspectorSources`] includes [`InspectorSource::Local`]. A pass
-/// runs on the pacing of [`ObserverListSync`] or when the filter changes, and rows are only
-/// rewritten when what they show changes.
-pub fn sync_observer_list(world: &mut World) {
-    let due = ObserverListSync::tick(world);
-    let Some(list) = world
-        .query_filtered::<Entity, With<InspectorObserverList>>()
-        .iter(world)
-        .next()
-    else {
-        return;
-    };
-    let entity = world.entity(list);
-    let (Some(settings), Some(filter)) = (
-        entity.get::<InspectorObserverList>(),
-        entity.get_ref::<ObserverListFilter>(),
-    ) else {
-        return;
-    };
-    if !due && !filter.is_changed() {
-        return;
-    }
-    let max_rows = settings.max_rows;
+fn tick_observer_list_sync(mut sync: ResMut<ObserverListSync>, time: Option<Res<Time<Real>>>) {
+    let delta = time.map(|t| t.delta()).unwrap_or_default();
+    sync.timer.tick(delta);
+}
 
+fn observer_list_due(
+    sync: Res<ObserverListSync>,
+    sources: Res<InspectorSources>,
+    changed_filters: Query<(), Changed<ObserverListFilter>>,
+    changed_lists: Query<(), Changed<InspectorObserverList>>,
+    added_slots: Query<(), Added<ObserverListSlot>>,
+) -> bool {
+    sync.timer.just_finished()
+        || sources.is_changed()
+        || !changed_filters.is_empty()
+        || !changed_lists.is_empty()
+        || !added_slots.is_empty()
+}
+
+fn read_observers(world: &World) -> Vec<ObserverRecord> {
     let local = world
         .resource::<InspectorSources>()
         .sources
         .contains(&InspectorSource::Local);
+    if !local {
+        return Vec::new();
+    }
+    observer_records(world, |origin| origin != ObserverOrigin::Inspector)
+}
+
+fn compare_observers(a: &ObserverRecord, b: &ObserverRecord) -> Ordering {
+    sort_key(a).cmp(&sort_key(b))
+}
+
+fn match_observer_query(
+    In(records): In<Vec<ObserverRecord>>,
+    filters: Query<&ObserverListFilter>,
+) -> Vec<ObserverRowData> {
+    let query = filters
+        .iter()
+        .next()
+        .map(|filter| filter.query.as_str())
+        .unwrap_or_default();
+    let pattern = FuzzyPattern::new(query);
+    records
+        .iter()
+        .filter_map(|record| row_content(record, &pattern))
+        .collect()
+}
+
+fn sync_observer_list_count(mut counts: Query<(&ObserverListCount, &mut Text, Option<&mut Node>)>) {
+    for (counts, mut shown, node) in &mut counts {
+        let engine = counts.total.saturating_sub(counts.after_engine);
+        let filtered = counts.after_engine.saturating_sub(counts.matched);
+        let more = counts.matched.saturating_sub(counts.listed);
+        let next = count_line(counts.listed, more, filtered, engine);
+        if let Some(mut node) = node
+            && node.display != Display::Flex
+        {
+            node.display = Display::Flex;
+        }
+        if shown.0 != next {
+            shown.0 = next;
+        }
+    }
+}
+
+fn sync_observer_list_note(
+    sources: Res<InspectorSources>,
+    selection: Res<InspectorSelection>,
+    mut notes: Query<(&mut Text, Option<&mut Node>), With<ObserverListNote>>,
+) {
+    let local = sources.sources.contains(&InspectorSource::Local);
     let remote = !local
-        || world
-            .resource::<InspectorSelection>()
+        || selection
             .0
             .as_ref()
             .is_some_and(|selection| selection.source != InspectorSource::Local);
-    let mut engine = 0;
-    let mut records = if local {
-        observer_records(world, |origin| match origin {
-            ObserverOrigin::Inspector => false,
-            ObserverOrigin::Engine if filter.hide_engine => {
-                engine += 1;
-                false
-            }
-            _ => true,
-        })
+    let text = note(remote, DebugName::ENABLED);
+    let display = if text.is_some() {
+        Display::Flex
     } else {
-        Vec::new()
+        Display::None
     };
-    records.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
-    let pattern = FuzzyPattern::new(&filter.query);
-    let mut rows = Vec::new();
-    let (mut more, mut filtered) = (0, 0);
-    for record in &records {
-        match row_content(record, &pattern) {
-            None => filtered += 1,
-            Some(_) if rows.len() == max_rows => more += 1,
-            Some(row) => rows.push(row),
+    for (mut shown, node) in &mut notes {
+        if let Some(mut node) = node
+            && node.display != display
+        {
+            node.display = display;
+        }
+        if let Some(text) = text
+            && shown.0 != text
+        {
+            shown.0 = text.to_string();
         }
     }
-
-    let count = count_line(rows.len(), more, filtered, engine);
-    write_rows(world, list, &rows);
-    show_text::<ObserverListCount>(world, list, Some(&count));
-    show_text::<ObserverListNote>(world, list, note(remote, DebugName::ENABLED));
 }
 
 fn sort_key(record: &ObserverRecord) -> (Option<&str>, bool, u32) {
@@ -470,9 +599,7 @@ fn targets_text(record: &ObserverRecord) -> String {
     }
 }
 
-type Row = (Entity, InspectorRowLabel, InspectorRowLabel);
-
-fn row_content(record: &ObserverRecord, pattern: &FuzzyPattern) -> Option<Row> {
+fn row_content(record: &ObserverRecord, pattern: &FuzzyPattern) -> Option<ObserverRowData> {
     let system = record
         .system
         .clone()
@@ -491,90 +618,36 @@ fn row_content(record: &ObserverRecord, pattern: &FuzzyPattern) -> Option<Row> {
         .filter(|i| summary_range.contains(*i))
         .map(|i| i - summary_range.start)
         .collect();
-    Some((
-        record.entity,
-        InspectorRowLabel {
+    Some(ObserverRowData {
+        observer: record.entity,
+        system: InspectorRowLabel {
             text: system,
             matched: matched.into_iter().filter(|i| *i < system_len).collect(),
         },
-        InspectorRowLabel {
+        detail: InspectorRowLabel {
             text: summary,
             matched: detail_matched,
         },
-    ))
+    })
 }
 
-fn write_rows(world: &mut World, list: Entity, planned: &[Row]) {
-    let rows = rows_container(world, list);
-    let mut existing: HashMap<Entity, Entity> = world
-        .get::<Children>(rows)
-        .into_iter()
-        .flatten()
-        .filter_map(|row| Some((world.get::<InspectorObserverRow>(*row)?.observer, *row)))
+fn sync_observer_row_labels(world: &mut World) {
+    let updates: Vec<(Entity, InspectorRowLabel, InspectorRowLabel)> = world
+        .query_filtered::<(Entity, &InspectorObserverRow), Changed<InspectorObserverRow>>()
+        .iter(world)
+        .map(|(row, data)| (row, data.system.clone(), data.detail.clone()))
         .collect();
-    let mut order = HashMap::<Entity, usize>::default();
-    for (observer, system, detail) in planned {
-        let row = match existing.remove(observer) {
-            Some(row) => row,
-            None => match world.spawn_scene(observer_row()) {
-                Ok(mut row) => {
-                    let observer = *observer;
-                    row.insert((InspectorObserverRow { observer }, ChildOf(rows)));
-                    row.id()
-                }
-                Err(error) => {
-                    warn!("failed to spawn an inspector observer row: {error}");
-                    continue;
-                }
-            },
-        };
-        order.insert(row, order.len());
+    for (row, system, detail) in updates {
         for (label, text) in [
             (find_with::<ObserverRowSystem>(world, row, None), system),
             (find_with::<ObserverRowDetail>(world, row, None), detail),
         ] {
             if let Some(label) = label
-                && world.get::<InspectorRowLabel>(label) != Some(text)
+                && world.get::<InspectorRowLabel>(label) != Some(&text)
             {
-                write_label(world, label, text.clone());
+                write_label(world, label, text);
             }
         }
-    }
-    for row in existing.into_values() {
-        world.despawn(row);
-    }
-    if let Some(mut selected) = world.get_mut::<SelectedTreeItem>(list)
-        && selected.0.is_some_and(|row| !order.contains_key(&row))
-    {
-        selected.0 = None;
-    }
-    if let Some(mut children) = world.get_mut::<Children>(rows) {
-        children.sort_by_key(|row| order.get(row).copied().unwrap_or(usize::MAX));
-    }
-}
-
-fn show_text<C: Component>(world: &mut World, list: Entity, text: Option<&str>) {
-    let Some(body) = world.get::<ChildOf>(list).map(ChildOf::parent) else {
-        return;
-    };
-    let Some(entity) = find_with::<C>(world, body, Some(list)) else {
-        return;
-    };
-    let display = if text.is_some() {
-        Display::Flex
-    } else {
-        Display::None
-    };
-    if let Some(mut node) = world.get_mut::<Node>(entity)
-        && node.display != display
-    {
-        node.display = display;
-    }
-    if let Some(text) = text
-        && let Some(mut shown) = world.get_mut::<Text>(entity)
-        && shown.0 != text
-    {
-        shown.0 = text.to_string();
     }
 }
 
@@ -592,7 +665,9 @@ fn find_with<C: Component>(world: &World, root: Entity, skip: Option<Entity>) ->
     None
 }
 
-fn observer_row() -> impl Scene {
+fn observer_row(item: &ObserverRowData) -> impl Scene + use<> {
+    let system = item.system.text.clone();
+    let detail = item.detail.text.clone();
     bsn! {
         @FeathersTreeItem {
             @label: bsn_list! {
@@ -605,7 +680,7 @@ fn observer_row() -> impl Scene {
                 ThemedText
                 Children [
                     ObserverRowSystem
-                    @row_label(String::new())
+                    @row_label(system)
                     ThemeTextColor(tokens::LISTROW_TEXT)
                     Node {
                         width: percent(100),
@@ -615,7 +690,7 @@ fn observer_row() -> impl Scene {
                     }
                     --
                     ObserverRowDetail
-                    @row_label(String::new())
+                    @row_label(detail)
                     ThemeTextColor(tokens::LISTROW_TEXT_DISABLED)
                     Node {
                         width: percent(100),
@@ -653,7 +728,7 @@ mod tests {
         app.init_asset::<bevy_image::Image>();
         app.init_asset::<bevy_text::Font>();
         let body = app.world_mut().spawn(InspectorUi).id();
-        let count = (ObserverListCount, Text::default(), ChildOf(body));
+        let count = (ObserverListCount::default(), Text::default(), ChildOf(body));
         let count = app.world_mut().spawn(count).id();
         let filter = ObserverListFilter {
             query: String::new(),
@@ -662,6 +737,7 @@ mod tests {
         let list = (InspectorObserverList::default(), filter, ChildOf(body));
         let mut list = app.world_mut().spawn((list, SelectedTreeItem::default()));
         let list = list.observe(inspector_observer_selected).id();
+        app.world_mut().spawn((ObserverListSlot, ChildOf(list)));
         (app, list, count)
     }
 
@@ -683,11 +759,10 @@ mod tests {
 
     fn rows(app: &App, list: Entity) -> Vec<(Entity, Entity)> {
         let world = app.world();
-        let rows = world.get::<Children>(rows_container(world, list));
-        let observer = |row: Entity| world.get::<InspectorObserverRow>(row).unwrap().observer;
+        let rows = world.get::<Children>(crate::entity_tree::rows_container(world, list));
         rows.into_iter()
             .flatten()
-            .map(|row| (*row, observer(*row)))
+            .filter_map(|row| Some((*row, world.get::<InspectorObserverRow>(*row)?.observer)))
             .collect()
     }
 
@@ -825,11 +900,11 @@ mod tests {
         let order: Vec<Entity> = records.iter().map(|record| record.entity).collect();
         assert_eq!(order, [health, pings, explode]);
 
-        let (_, system, detail) = row_content(&records[0], &FuzzyPattern::new("")).unwrap();
-        assert_eq!(system.text, format!("Observer {health}"));
-        assert_eq!(detail.text, "Add (Component) -> Player");
-        let (_, _, detail) = row_content(&records[2], &FuzzyPattern::new("")).unwrap();
-        assert_eq!(detail.text, "Event -> global");
+        let row = row_content(&records[0], &FuzzyPattern::new("")).unwrap();
+        assert_eq!(row.system.text, format!("Observer {health}"));
+        assert_eq!(row.detail.text, "Add (Component) -> Player");
+        let row = row_content(&records[2], &FuzzyPattern::new("")).unwrap();
+        assert_eq!(row.detail.text, "Event -> global");
         assert_eq!(note(false, false), Some(NAMES_NOTE));
         assert_eq!(note(true, false), Some(LOCAL_ONLY_NOTE));
         assert_eq!(note(false, true), None);
@@ -847,7 +922,7 @@ mod tests {
             .find(|record| record.entity == observer)
             .unwrap();
 
-        let (_, _, detail) = row_content(&record, &FuzzyPattern::new("")).unwrap();
-        assert_eq!(detail.text, format!("Explode -> Entity {target}"));
+        let row = row_content(&record, &FuzzyPattern::new("")).unwrap();
+        assert_eq!(row.detail.text, format!("Explode -> Entity {target}"));
     }
 }
