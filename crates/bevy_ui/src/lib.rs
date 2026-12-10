@@ -35,6 +35,7 @@ mod scroll_into_view;
 mod stack;
 mod ui_node;
 mod val;
+pub mod diff;
 
 use bevy_text::{detect_text_needs_rerender, EditableTextSystems};
 pub use geometry::*;
