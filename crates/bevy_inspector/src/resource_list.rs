@@ -10,14 +10,15 @@ use bevy_app::{Propagate, PropagateOver};
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref},
     component::{Component, ComponentId, ComponentInfo},
-    entity::Entity,
+    entity::{Entity, EntityHashSet},
     event::EntityEvent,
-    hierarchy::{ChildOf, Children},
+    hierarchy::Children,
     observer::On,
-    query::With,
+    query::{Added, Changed, With},
     reflect::{AppTypeRegistry, ReflectComponent, ReflectResource},
     resource::Resource,
-    system::{Query, Res, ResMut},
+    schedule::{IntoScheduleConfigs, ScheduleConfigs},
+    system::{In, IntoSystem, Query, Res, ResMut, ScheduleSystem},
     template::template,
     world::World,
 };
@@ -26,26 +27,28 @@ use bevy_feathers::{
     containers::subpane_body,
     controls::{FeathersTextInput, FeathersTextInputContainer, FeathersTreeItem, FeathersTreeView},
     display::icon,
-    theme::{SurfaceLevel, ThemeContext, ThemeTextColor},
+    theme::{SurfaceLevel, ThemeContext, ThemeTextColor, ThemeToken},
     tokens,
 };
 use bevy_fuzzy::FuzzyPattern;
-use bevy_log::warn;
-use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
-use bevy_scene::{bsn, bsn_list, on, Scene, WorldSceneExt};
+use bevy_scene::{bsn, bsn_list, on, Scene};
 use bevy_text::{
     EditableText, FontSize, FontSourceTemplate, FontWeight, LineBreak, Placeholder, TextEdit,
     TextEditChange, TextFont, TextLayout,
 };
-use bevy_ui::{px, widget::Text, AlignItems, Node, UiRect};
+use bevy_ui::{
+    diff::{apply_diff, run_diff, DiffData, DiffItem, DiffSlot},
+    px,
+    widget::Text,
+    AlignItems, Display, Node, UiRect,
+};
 use bevy_ui_widgets::{tree_view_self_update, ValueChange};
 
 use crate::{
-    entity_tree::{
-        row_label, row_label_entity, rows_container, write_label, InspectorRowLabel, FILTER_ICON,
-    },
-    InspectableEntity, InspectorSelection, InspectorSource, InspectorSources, PanelSync,
+    entity_tree::{row_label, row_label_entity, write_label, InspectorRowLabel, FILTER_ICON},
+    resource_list_visible, sync_when_shown, InspectableEntity, InspectorSelection, InspectorSource,
+    InspectorSources, PanelSync,
 };
 
 /// The default number of rows a resource list shows before summarizing the rest in one row.
@@ -67,13 +70,32 @@ impl Default for InspectorResourceList {
     }
 }
 
-/// A row of the resource list, and the resource entity it displays.
-#[derive(Component, Debug, Clone, Reflect)]
-#[reflect(Component, Debug, Clone)]
-pub struct InspectorResourceRow {
+/// Data displayed by a row of the resource list.
+#[derive(Debug, Clone, PartialEq, Eq, Reflect)]
+#[reflect(Debug, Clone, PartialEq)]
+pub struct ResourceRowData {
     /// The entity holding the resource in the local world.
     pub inspected: Entity,
+    /// The label text and highlighted filter match indices.
+    pub label: InspectorRowLabel,
+    /// Whether the resource type is registered with [`ReflectComponent`].
+    pub reflected: bool,
 }
+
+impl DiffItem for ResourceRowData {
+    type Id = Entity;
+
+    fn id(&self) -> &Self::Id {
+        &self.inspected
+    }
+
+    fn content_eq(&self, other: &Self) -> bool {
+        self.label == other.label && self.reflected == other.reflected
+    }
+}
+
+/// A row of the resource list, holding its [`ResourceRowData`].
+pub type InspectorResourceRow = DiffData<ResourceRowData>;
 
 /// The final row of a resource list, counting the resources beyond its row limit.
 #[derive(Component, Debug, Default, Clone, Copy, Reflect)]
@@ -94,12 +116,26 @@ pub struct ResourceListFilterInput;
 #[reflect(Resource, Debug, Default, Clone, PartialEq)]
 pub struct ResourceListFilter(pub String);
 
-/// The resources, row limit and filter query a resource list last displayed.
-#[derive(Component, Default)]
-struct ListedResources {
-    resources: HashSet<Entity>,
-    max_rows: usize,
-    query: String,
+/// Anchor slot inside [`InspectorResourceList`] where diff-managed resource rows are spliced.
+#[derive(Component, Debug, Default, Clone, Copy, Reflect)]
+#[reflect(Component, Debug, Default, Clone)]
+#[require(DiffSlot)]
+pub struct ResourceListSlot;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ResourceCatalogEntry {
+    unreflected: bool,
+    name: String,
+    entity: Entity,
+}
+
+/// Cached sorted snapshot of the local world's resources, refreshed on [`ResourceListSync`].
+#[derive(Resource, Default)]
+pub(crate) struct ResourceCatalog {
+    resources: EntityHashSet,
+    entries: Vec<ResourceCatalogEntry>,
+    local: bool,
+    initialized: bool,
 }
 
 /// Pacing of the resource list synchronization pass.
@@ -138,7 +174,13 @@ pub fn resource_list_body() -> impl Scene {
             ]
             --
             InspectorResourceList
-            @FeathersTreeView
+            @FeathersTreeView {
+                @rows: bsn_list! {
+                    ResourceListSlot
+                    --
+                    @overflow_row()
+                },
+            }
             Node {
                 flex_grow: 1.0,
                 min_height: px(0),
@@ -200,212 +242,209 @@ pub(crate) fn sync_resource_filter_input(
     }
 }
 
-/// Adds, removes and relabels resource list rows so that they match the resources of the local
-/// world and the [`ResourceListFilter`].
-///
-/// The list stays empty unless [`InspectorSources`] includes [`InspectorSource::Local`]. Rows are
-/// only rebuilt when the set of resources, the row limit or the filter changes, and a filter
-/// change forces a pass.
-pub fn sync_resource_list(world: &mut World) {
+pub(crate) fn resource_list_sync_systems() -> ScheduleConfigs<ScheduleSystem> {
+    (
+        resource_list_visible.pipe(sync_when_shown::<InspectorResourceList>),
+        refresh_resource_catalog.run_if(resource_list_visible),
+        (
+            rank_and_cap_resources
+                .pipe(update_overflow_footer)
+                .pipe(run_diff)
+                .pipe(apply_diff::<ResourceListSlot, _, _, _>(resource_row)),
+            sync_resource_row_labels,
+        )
+            .chain()
+            .run_if(resource_list_visible)
+            .run_if(resource_list_dirty),
+    )
+        .chain()
+}
+
+fn resource_list_dirty(
+    catalog: Res<ResourceCatalog>,
+    filter: Res<ResourceListFilter>,
+    changed_lists: Query<(), Changed<InspectorResourceList>>,
+    added_slots: Query<(), Added<ResourceListSlot>>,
+) -> bool {
+    catalog.is_changed()
+        || filter.is_changed()
+        || !changed_lists.is_empty()
+        || !added_slots.is_empty()
+}
+
+fn live_resources(world: &World) -> impl Iterator<Item = (ComponentId, Entity)> + '_ {
+    world
+        .resource_entities()
+        .iter()
+        .filter(|(id, entity)| {
+            world
+                .get_entity(*entity)
+                .is_ok_and(|entity_ref| entity_ref.contains_id(*id))
+        })
+}
+
+fn refresh_resource_catalog(world: &mut World) {
     let due = ResourceListSync::tick(world);
-    let Some((list, max_rows)) = world
-        .query::<(Entity, &InspectorResourceList)>()
-        .iter(world)
-        .next()
-        .map(|(list, settings)| (list, settings.max_rows))
-    else {
-        return;
-    };
-    let query = world
-        .get_resource::<ResourceListFilter>()
-        .map(|filter| filter.0.trim().to_string())
-        .unwrap_or_default();
-    let query_changed = world
-        .get::<ListedResources>(list)
-        .is_none_or(|listed| listed.query != query);
-    if !due && !query_changed {
+    let sources_changed = world.is_resource_changed::<InspectorSources>();
+    if !due && !sources_changed && world.resource::<ResourceCatalog>().initialized {
         return;
     }
-    let rows = rows_container(world, list);
 
     let local = world
         .resource::<InspectorSources>()
         .sources
         .contains(&InspectorSource::Local);
-    let resources: HashMap<Entity, ComponentId> = if local {
-        world
-            .resource_entities()
-            .iter()
-            .filter(|(id, entity)| {
-                world
-                    .get_entity(*entity)
-                    .is_ok_and(|entity| entity.contains_id(*id))
-            })
-            .map(|(id, entity)| (entity, id))
-            .collect()
-    } else {
-        HashMap::default()
+
+    let (changed, live_count) = {
+        let catalog = world.resource::<ResourceCatalog>();
+        let mut live_count = 0usize;
+        let mut all_present = catalog.initialized && catalog.local == local;
+        if local {
+            for (_, entity) in live_resources(world) {
+                live_count += 1;
+                if all_present && !catalog.resources.contains(&entity) {
+                    all_present = false;
+                }
+            }
+        }
+        (!all_present || live_count != catalog.resources.len(), live_count)
     };
 
-    if world.get::<ListedResources>(list).is_some_and(|listed| {
-        listed.max_rows == max_rows
-            && listed.query == query
-            && listed.resources.len() == resources.len()
-            && resources
-                .keys()
-                .all(|entity| listed.resources.contains(entity))
-    }) {
+    if !changed {
         return;
     }
 
-    let mut entries: Vec<(bool, String, Entity)> = {
+    let mut resources = EntityHashSet::with_capacity(live_count);
+    let mut entries = Vec::with_capacity(live_count);
+    if local {
         let registry = world.get_resource::<AppTypeRegistry>().map(|r| r.read());
-        resources
-            .iter()
-            .map(|(entity, id)| {
-                let reflected = world
-                    .components()
-                    .get_info(*id)
-                    .and_then(ComponentInfo::type_id)
-                    .and_then(|type_id| registry.as_ref()?.get(type_id))
-                    .is_some_and(|registration| registration.data::<ReflectComponent>().is_some());
-                (!reflected, crate::component_short_name(world, *id), *entity)
-            })
-            .collect()
-    };
-    entries.sort();
-    let ranked = FuzzyPattern::new(&query).rank(&entries, |(_, label, _)| label.as_str());
+        for (id, entity) in live_resources(world) {
+            resources.insert(entity);
+            let info = world.components().get_info(id);
+            let registration = info
+                .and_then(ComponentInfo::type_id)
+                .and_then(|type_id| registry.as_ref()?.get(type_id));
+            let reflected = registration
+                .is_some_and(|reg| reg.data::<ReflectComponent>().is_some());
+            let name = registration
+                .map(|reg| reg.type_info().type_path_table().short_path().to_string())
+                .unwrap_or_else(|| {
+                    info.map(|info| ComponentInfo::name(info).shortname().to_string())
+                        .unwrap_or_else(|| id.index().to_string())
+                });
+            entries.push(ResourceCatalogEntry {
+                unreflected: !reflected,
+                name,
+                entity,
+            });
+        }
+        entries.sort();
+    }
+
+    let mut catalog = world.resource_mut::<ResourceCatalog>();
+    catalog.resources = resources;
+    catalog.entries = entries;
+    catalog.local = local;
+    catalog.initialized = true;
+}
+
+fn rank_and_cap_resources(
+    catalog: Res<ResourceCatalog>,
+    filter: Option<Res<ResourceListFilter>>,
+    lists: Query<&InspectorResourceList>,
+) -> (Vec<ResourceRowData>, usize) {
+    let max_rows = lists
+        .iter()
+        .next()
+        .map(|list| list.max_rows)
+        .unwrap_or(MAX_RESOURCE_ROWS);
+    let query = filter
+        .as_deref()
+        .map(|filter| filter.0.trim())
+        .unwrap_or_default();
+
+    let ranked = FuzzyPattern::new(query).rank(&catalog.entries, |entry| entry.name.as_str());
     let hidden = ranked.len().saturating_sub(max_rows);
-    let entries: Vec<(bool, InspectorRowLabel, Entity)> = ranked
+    let items: Vec<ResourceRowData> = ranked
         .into_iter()
         .take(max_rows)
         .map(|ranked| {
-            let (unreflected, text, entity) = &entries[ranked.index];
-            let label = InspectorRowLabel {
-                text: text.clone(),
-                matched: ranked.matched.indices,
-            };
-            (*unreflected, label, *entity)
+            let entry = &catalog.entries[ranked.index];
+            ResourceRowData {
+                inspected: entry.entity,
+                label: InspectorRowLabel {
+                    text: entry.name.clone(),
+                    matched: ranked.matched.indices,
+                },
+                reflected: !entry.unreflected,
+            }
         })
         .collect();
 
-    let shown: HashMap<Entity, usize> = entries
-        .iter()
-        .enumerate()
-        .map(|(position, (.., entity))| (*entity, position))
-        .collect();
-    let existing: Vec<(Entity, Entity)> = world
-        .get::<Children>(rows)
-        .map(|children| {
-            children
-                .iter()
-                .copied()
-                .filter_map(|row| Some((row, world.get::<InspectorResourceRow>(row)?.inspected)))
-                .collect()
-        })
-        .unwrap_or_default();
+    (items, hidden)
+}
 
-    for (row, inspected) in &existing {
-        if !shown.contains_key(inspected)
-            && let Ok(row) = world.get_entity_mut(*row)
-        {
-            row.despawn();
+fn update_overflow_footer(
+    In((items, hidden)): In<(Vec<ResourceRowData>, usize)>,
+    mut overflow: Query<(&mut Text, &mut Node), With<InspectorResourceOverflow>>,
+) -> Vec<ResourceRowData> {
+    for (mut text, mut node) in &mut overflow {
+        if hidden == 0 {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+        } else {
+            let next = format!("{hidden} more");
+            if text.0 != next {
+                text.0 = next;
+            }
+            if node.display != Display::Flex {
+                node.display = Display::Flex;
+            }
         }
     }
 
-    let existing_rows: HashMap<Entity, Entity> = existing
-        .iter()
-        .map(|(row, inspected)| (*inspected, *row))
+    items
+}
+
+fn sync_resource_row_labels(world: &mut World) {
+    let updates: Vec<(Entity, InspectorRowLabel, bool)> = world
+        .query_filtered::<(Entity, &InspectorResourceRow), Changed<InspectorResourceRow>>()
+        .iter(world)
+        .map(|(row, data)| (row, data.label.clone(), data.reflected))
         .collect();
-    for (unreflected, label, inspected) in entries {
-        let row = match existing_rows.get(&inspected) {
-            Some(row) => *row,
-            None => match world.spawn_scene(resource_row(label.text.clone(), !unreflected)) {
-                Ok(mut row) => {
-                    row.insert((InspectorResourceRow { inspected }, ChildOf(rows)));
-                    row.id()
-                }
-                Err(error) => {
-                    warn!("failed to spawn an inspector resource row: {error}");
-                    continue;
-                }
-            },
+    for (row, label, reflected) in updates {
+        let Some(label_entity) = row_label_entity(world, row) else {
+            continue;
         };
-        if let Some(label_entity) = row_label_entity(world, row)
-            && world.get::<InspectorRowLabel>(label_entity) != Some(&label)
+        let color = row_text_color(reflected);
+        if world
+            .get::<ThemeTextColor>(label_entity)
+            .is_some_and(|current| current.0 != color)
         {
+            world.entity_mut(label_entity).insert(ThemeTextColor(color));
+        }
+        if world.get::<InspectorRowLabel>(label_entity) != Some(&label) {
             write_label(world, label_entity, label);
         }
     }
-
-    sync_overflow_row(world, rows, hidden);
-
-    let positions: HashMap<Entity, usize> = world
-        .get::<Children>(rows)
-        .map(|children| {
-            children
-                .iter()
-                .copied()
-                .filter_map(|row| {
-                    let inspected = world.get::<InspectorResourceRow>(row)?.inspected;
-                    Some((row, *shown.get(&inspected)?))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(mut children) = world.get_mut::<Children>(rows) {
-        children.sort_by_key(|row| positions.get(row).copied().unwrap_or(usize::MAX));
-    }
-
-    world.entity_mut(list).insert(ListedResources {
-        resources: resources.into_keys().collect(),
-        max_rows,
-        query,
-    });
 }
 
-/// Spawns, updates or despawns the row counting the `hidden` resources beyond the row limit.
-fn sync_overflow_row(world: &mut World, list: Entity, hidden: usize) {
-    let existing = world.get::<Children>(list).and_then(|children| {
-        children
-            .iter()
-            .copied()
-            .find(|child| world.get::<InspectorResourceOverflow>(*child).is_some())
-    });
-    let text = format!("{hidden} more");
-    match (existing, hidden) {
-        (Some(row), 0) => {
-            if let Ok(row) = world.get_entity_mut(row) {
-                row.despawn();
-            }
-        }
-        (Some(row), _) => {
-            if let Some(mut label) = world.get_mut::<Text>(row)
-                && label.0 != text
-            {
-                label.0 = text;
-            }
-        }
-        (None, 0) => {}
-        (None, _) => match world.spawn_scene(overflow_row(text)) {
-            Ok(mut row) => {
-                row.insert(ChildOf(list));
-            }
-            Err(error) => warn!("failed to spawn an inspector resource row: {error}"),
-        },
-    }
-}
-
-fn resource_row(label: String, reflected: bool) -> impl Scene {
-    let color = if reflected {
+fn row_text_color(reflected: bool) -> ThemeToken {
+    if reflected {
         tokens::LISTROW_TEXT
     } else {
         tokens::LISTROW_TEXT_DISABLED
-    };
+    }
+}
+
+fn resource_row(item: &ResourceRowData) -> impl Scene + use<> {
+    let color = row_text_color(item.reflected);
+    let text = item.label.text.clone();
     bsn! {
         @FeathersTreeItem {
             @label: bsn_list! {
-                @row_label(label)
+                @row_label(text)
                 ThemeTextColor({color.clone()})
                 Node {
                     min_width: px(0),
@@ -420,10 +459,10 @@ fn resource_row(label: String, reflected: bool) -> impl Scene {
     }
 }
 
-fn overflow_row(text: String) -> impl Scene {
+fn overflow_row() -> impl Scene {
     bsn! {
         InspectorResourceOverflow
-        Text(text)
+        Text(String::new())
         TextFont {
             font: FontSourceTemplate::Families(fonts::SANS),
             font_size: FontSize::Px(14.0),
@@ -432,6 +471,7 @@ fn overflow_row(text: String) -> impl Scene {
         PropagateOver<TextFont>
         ThemeTextColor(tokens::LISTROW_TEXT_DISABLED)
         Node {
+            display: Display::None,
             min_height: size::ROW_HEIGHT,
             align_items: AlignItems::Center,
             padding: UiRect::left(px(24)),
@@ -453,6 +493,7 @@ mod tests {
     use bevy_app::{App, TaskPoolPlugin};
     use bevy_asset::{AssetApp, AssetPlugin};
     use bevy_ecs::{
+        hierarchy::ChildOf,
         reflect::ReflectResource,
         resource::{IsResource, Resource},
     };
@@ -499,17 +540,26 @@ mod tests {
     }
 
     fn spawn_capped_list(app: &mut App, max_rows: usize) -> Entity {
+        use bevy_scene::WorldSceneExt;
         let panel = app.world_mut().spawn(InspectorUi).id();
-        app.world_mut()
+        let list = app
+            .world_mut()
             .spawn((InspectorResourceList { max_rows }, ChildOf(panel)))
             .observe(inspector_resource_selected)
-            .id()
+            .id();
+        app.world_mut().spawn((ResourceListSlot, ChildOf(list)));
+        let overflow = app.world_mut().spawn_scene(overflow_row()).unwrap().id();
+        app.world_mut().entity_mut(overflow).insert(ChildOf(list));
+        list
     }
 
     fn overflow_text(app: &App, list: Entity) -> Option<String> {
         let children = app.world().get::<Children>(list)?;
         let last = *children.last()?;
         app.world().get::<InspectorResourceOverflow>(last)?;
+        if app.world().get::<Node>(last)?.display == Display::None {
+            return None;
+        }
         Some(app.world().get::<Text>(last)?.0.clone())
     }
 

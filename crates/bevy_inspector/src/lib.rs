@@ -85,8 +85,8 @@ use crate::entity_tree::{
 use crate::overlay::{InspectorOverlay, InspectorPanels};
 use crate::picking::pick_for_inspector;
 use crate::resource_list::{
-    sync_resource_filter_input, sync_resource_list, InspectorResourceList, InspectorResourceRow,
-    ResourceListFilter, ResourceListSync,
+    resource_list_sync_systems, sync_resource_filter_input, InspectorResourceList,
+    InspectorResourceRow, ResourceCatalog, ResourceListFilter, ResourceListSync,
 };
 
 /// Where the inspector reads its data from.
@@ -492,6 +492,7 @@ impl Plugin for InspectorPlugin {
             .init_resource::<TreeReveal>()
             .init_resource::<ResourceListSync>()
             .init_resource::<ResourceListFilter>()
+            .init_resource::<ResourceCatalog>()
             .init_resource::<DetailsIndex>()
             .init_resource::<DetailsCollapsed>()
             .init_resource::<DetailsColumnSplits>()
@@ -524,11 +525,7 @@ impl Plugin for InspectorPlugin {
                             .run_if(entity_tree_visible),
                     )
                         .chain(),
-                    (
-                        resource_list_visible.pipe(sync_when_shown::<InspectorResourceList>),
-                        sync_resource_list.run_if(resource_list_visible),
-                    )
-                        .chain(),
+                    resource_list_sync_systems(),
                     show_selection_in_lists.run_if(
                         resource_changed::<InspectorSelection>
                             .or_eager(any_match_filter::<Added<InspectorResourceRow>>)
