@@ -25,7 +25,7 @@ use bevy_ecs::{
     reflect::{AppTypeRegistry, ReflectComponent, ReflectResource},
     resource::{IsResource, Resource},
     schedule::{IntoScheduleConfigs, ScheduleConfigs, SystemSet},
-    system::{Commands, IntoSystem, Query, Res, ResMut, ScheduleSystem, SystemIdMarker},
+    system::{Commands, InRef, IntoSystem, Query, Res, ResMut, ScheduleSystem, SystemIdMarker},
     template::template,
     world::World,
 };
@@ -56,17 +56,18 @@ use bevy_text::{
 use bevy_time::{Real, Time};
 use bevy_ui::{
     diff::{
-        apply_diff_with, expand_collapse, flatten_tree, run_diff, DiffExpanded, DiffHandler,
-        DiffItem, DiffSlot, DiffTreeItem, FlatDiffTreeItem,
+        apply_diff_with, count_into_component, expand_collapse, flatten_tree, run_diff, tap,
+        window, DiffExpanded, DiffHandler, DiffItem, DiffRange, DiffSlot, DiffTreeItem,
+        FlatDiffTreeItem,
     },
     percent, px,
     widget::Text,
     BorderRadius, ComputedNode, Display, Expanded, Node, Overflow, PositionType, ScrollIntoView,
-    Selected, UiRect, Val,
+    ScrollPosition, Selected, UiRect, Val,
 };
 use bevy_ui_widgets::{
-    tree_view_self_update, SelectedTreeItem, TreeItem, TreeItemChildren, TreeItemExpandChange,
-    ValueChange,
+    sync_flat_tree_spacers, sync_flat_tree_viewport, tree_view_self_update, FlatTreeViewport,
+    SelectedTreeItem, TreeItem, TreeItemChildren, TreeItemExpandChange, ValueChange,
 };
 use bevy_utils::DebugName;
 
@@ -290,6 +291,7 @@ pub fn entity_tree_body() -> impl Scene {
             }
             --
             InspectorTreeView
+            template(|_| Ok(FlatTreeViewport::new(ROW_HEIGHT + 2.0)))
             @FeathersFlatTreeView {
                 @rows: bsn_list! {
                     EntityTreeSlot
@@ -470,16 +472,21 @@ pub(crate) fn entity_tree_sync_systems() -> ScheduleConfigs<ScheduleSystem> {
     (
         entity_tree_visible.pipe(sync_when_shown::<InspectorTreeView>),
         tick_entity_tree_sync.run_if(entity_tree_visible),
+        sync_flat_tree_viewport.run_if(entity_tree_visible),
         prepare_tree_reveal.run_if(entity_tree_visible),
         (
             prepare_entity_tree_filter,
             read_entity_tree
                 .pipe(expand_collapse::<EntityTreeExpanded, _>())
                 .pipe(flatten_tree())
+                .pipe(tap(scroll_viewport_to_reveal))
+                .pipe(count_into_component::<FlatTreeViewport, _>())
+                .pipe(window::<FlatTreeViewport, _>())
                 .pipe(run_diff)
                 .pipe(apply_diff_with::<EntityTreeSlot, _, _>(
                     EntityTreeRowHandler,
                 )),
+            sync_flat_tree_spacers,
             sync_entity_tree_filter_note,
             restore_selection,
         )
@@ -503,14 +510,56 @@ fn entity_tree_due(
     filter: Option<Res<EntityTreeFilter>>,
     filter_state: Res<EntityTreeFilterState>,
     sources: Res<InspectorSources>,
+    reveal: Res<TreeReveal>,
     added_slots: Query<(), Added<EntityTreeSlot>>,
+    changed_viewports: Query<(), (With<InspectorTreeView>, Changed<FlatTreeViewport>)>,
 ) -> bool {
     let query = filter.as_deref().map(|f| f.0.trim()).unwrap_or_default();
     sync.timer.just_finished()
         || expanded.is_changed()
         || filter_state.applied != query
         || sources.is_changed()
+        || (reveal.is_changed() && reveal.0.is_some())
         || !added_slots.is_empty()
+        || !changed_viewports.is_empty()
+}
+
+fn scroll_viewport_to_reveal(
+    InRef(items): InRef<Vec<FlatDiffTreeItem<EntityTreeRow>>>,
+    reveal: Res<TreeReveal>,
+    mut trees: Query<(&mut FlatTreeViewport, Option<&Children>), With<InspectorTreeView>>,
+    mut scroll_positions: Query<&mut ScrollPosition, With<TreeItemChildren>>,
+) {
+    let Some(target) = reveal.0 else {
+        return;
+    };
+    let Some(index) = items.iter().position(|item| {
+        matches!(
+            &item.data.kind,
+            EntityTreeRowKind::Entity(data)
+                if data.inspected == target && data.source == InspectorSource::Local
+        )
+    }) else {
+        return;
+    };
+    for (mut viewport, children) in &mut trees {
+        if viewport.row_height <= 0.0 || viewport.viewport_height <= 0.0 {
+            continue;
+        }
+        let range = viewport.range(items.len());
+        if range.contains(&index) {
+            continue;
+        }
+        let target_scroll = (viewport.row_offset_y(index) - viewport.viewport_height * 0.5).max(0.0);
+        viewport.scroll_y = target_scroll;
+        if let Some(children) = children {
+            for &child in children.iter() {
+                if let Ok(mut scroll) = scroll_positions.get_mut(child) {
+                    scroll.0.y = target_scroll;
+                }
+            }
+        }
+    }
 }
 
 fn prepare_tree_reveal(world: &mut World) {
@@ -2803,5 +2852,63 @@ mod tests {
 
         select(&mut app, parent);
         assert_eq!(guide(&app), tokens::TREE_GUIDE);
+    }
+
+    #[test]
+    fn viewport_windows_large_tree_and_reveals_offscreen_entity() {
+        let mut app = test_app();
+        let body = app.world_mut().spawn_scene(entity_tree_body()).unwrap().id();
+        app.world_mut().entity_mut(body).insert(InspectorUi);
+        let entities: Vec<Entity> = (0..200)
+            .map(|i| app.world_mut().spawn(Name::new(format!("Item_{i:03}"))).id())
+            .collect();
+
+        let tree = app
+            .world_mut()
+            .query_filtered::<Entity, With<InspectorTreeView>>()
+            .single(app.world())
+            .unwrap();
+        let scroll = child_with::<TreeItemChildren>(app.world(), tree).unwrap();
+        // 230px tall viewport at 23px/row = ~10 visible rows + 8 overscan -> ~19 mounted rows
+        app.world_mut().entity_mut(scroll).insert(ComputedNode {
+            size: bevy_math::Vec2::new(280.0, 230.0),
+            ..Default::default()
+        });
+        app.update();
+
+        let mounted_count = app
+            .world_mut()
+            .query_filtered::<Entity, With<InspectorEntityRow>>()
+            .iter(app.world())
+            .count();
+        assert!(
+            mounted_count < 30,
+            "expected windowed row count < 30, got {mounted_count}"
+        );
+        assert!(find_entity_row(app.world(), entities[0], InspectorSource::Local).is_some());
+        assert!(find_entity_row(app.world(), entities[190], InspectorSource::Local).is_none());
+
+        let top = child_with::<bevy_ui_widgets::FlatTreeSpacerTop>(app.world(), scroll).unwrap();
+        let bottom =
+            child_with::<bevy_ui_widgets::FlatTreeSpacerBottom>(app.world(), scroll).unwrap();
+        assert_eq!(app.world().get::<Node>(top).unwrap().display, Display::None);
+        assert_eq!(
+            app.world().get::<Node>(bottom).unwrap().display,
+            Display::Flex
+        );
+
+        // Scroll down to row ~100
+        app.world_mut().get_mut::<ScrollPosition>(scroll).unwrap().0.y = 100.0 * (ROW_HEIGHT + 2.0);
+        app.update();
+        assert!(find_entity_row(app.world(), entities[100], InspectorSource::Local).is_some());
+        assert!(find_entity_row(app.world(), entities[0], InspectorSource::Local).is_none());
+        assert_eq!(app.world().get::<Node>(top).unwrap().display, Display::Flex);
+
+        // Reveal off-screen entity #190 -> viewport jumps and mounts its row
+        app.world_mut().resource_mut::<InspectorSelection>().0 =
+            Some(InspectableEntity::new(entities[190], InspectorSource::Local));
+        app.world_mut().resource_mut::<TreeReveal>().0 = Some(entities[190]);
+        app.update();
+        assert!(find_entity_row(app.world(), entities[190], InspectorSource::Local).is_some());
     }
 }

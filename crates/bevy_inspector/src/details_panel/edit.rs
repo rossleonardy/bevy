@@ -45,8 +45,7 @@ use super::{
     sync::refresh_details_panel,
     ticks::record_inspector_write,
     walk::{scalar_value, walk_entries},
-    ComponentKey, DetailsItem, DetailsItemKind, DetailsSyncState, FieldEdit, FieldValue,
-    InspectorField,
+    DetailsItem, DetailsItemKind, DetailsSyncState, FieldEdit, FieldValue, InspectorField,
 };
 use crate::{InspectorSource, InspectorSources};
 
@@ -385,12 +384,7 @@ fn write_field_edit(world: &mut World, edit: &FieldEdit) {
     if write == FieldWrite::Written {
         component.set_changed();
         if let Some(id) = id {
-            record_inspector_write(
-                world,
-                edit.entity,
-                ComponentKey::from(edit.component.as_str()),
-                id,
-            );
+            record_inspector_write(world, edit.entity, id);
         }
         refresh_details_panel(world);
     }
@@ -401,11 +395,10 @@ fn write_field_edit(world: &mut World, edit: &FieldEdit) {
         );
     }
     if !held {
-        if let Some(mut state) = world.get_resource_mut::<DetailsSyncState>() {
-            *state
-                .revert_revisions
-                .entry(ComponentKey::from(edit.component.as_str()))
-                .or_default() += 1;
+        if let Some(id) = id
+            && let Some(mut state) = world.get_resource_mut::<DetailsSyncState>()
+        {
+            *state.revert_revisions.entry(id).or_default() += 1;
         }
         refresh_details_panel(world);
     }

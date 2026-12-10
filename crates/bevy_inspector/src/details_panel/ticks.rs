@@ -13,10 +13,15 @@
 //! next refresh without a write.
 
 use alloc::{format, string::String, vec::Vec};
+use core::time::Duration;
 
 use bevy_ecs::{
-    change_detection::ComponentTicks, component::{Component, ComponentId}, entity::Entity,
-    hierarchy::Children, world::World,
+    change_detection::{ComponentTicks, Tick},
+    component::{Component, ComponentId},
+    entity::Entity,
+    hierarchy::Children,
+    system::{Query, Res, SystemChangeTick},
+    world::World,
 };
 use bevy_feathers::{
     constants::{fonts, size},
@@ -28,16 +33,17 @@ use bevy_feathers::{
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_scene::{bsn, Scene};
 use bevy_text::{FontSourceTemplate, FontWeight, LineBreak, TextLayout};
-use bevy_ui::{px, Node, UiRect};
+use bevy_time::{Real, Time};
+use bevy_ui::{px, widget::Text, Node, UiRect};
 
 use super::{
     rows::{descendant_with, spawn_child_scene},
-    tick_log::tick_age,
-    ComponentDetails, ComponentKey, DetailsSyncState,
+    tick_log::{tick_age, TickLog},
+    ComponentDetails, DetailsSyncState,
 };
 
-#[derive(Component, Debug, Default, Clone, Copy)]
-pub(super) struct InspectorDetailsTicks;
+#[derive(Component, Debug, Clone, Copy)]
+pub(super) struct InspectorDetailsTicks(pub(super) ComponentTicks);
 
 pub(super) const WRITE_BAR_WIDTH: f32 = 2.0;
 pub(super) const UNWRITTEN_BAR: ThemeToken = tokens::TAB_STRIPE;
@@ -57,13 +63,53 @@ pub(super) fn ticks_text(world: &World, ticks: ComponentTicks) -> String {
     }
 }
 
-/// Remembers the changed tick of a component the panel just wrote, so the write is not marked.
-pub(super) fn record_inspector_write(
-    world: &mut World,
-    entity: Entity,
-    key: ComponentKey,
-    id: ComponentId,
+/// Formats the ticks row text from `ticks`, `now`, `elapsed`, and `log`.
+fn format_ticks_text(
+    ticks: ComponentTicks,
+    now: Tick,
+    elapsed: Option<Duration>,
+    log: Option<&TickLog>,
+) -> String {
+    let line = format!(
+        "added tick {}, changed tick {}",
+        ticks.added.get(),
+        ticks.changed.get()
+    );
+    let ages = elapsed
+        .zip(log)
+        .and_then(|(elapsed, log)| {
+            Some((
+                log.age(ticks.added, now, elapsed)?,
+                log.age(ticks.changed, now, elapsed)?,
+            ))
+        });
+    match ages {
+        Some((added, changed)) => format!("added {added}, changed {changed}\n{line}"),
+        None => line,
+    }
+}
+
+/// Refreshes the displayed tick-age text on all expanded [`InspectorDetailsTicks`] rows without
+/// triggering full component card diffs.
+pub(super) fn sync_details_ticks_text(
+    time: Option<Res<Time<Real>>>,
+    log: Option<Res<TickLog>>,
+    change_tick: SystemChangeTick,
+    mut ticks_rows: Query<(&InspectorDetailsTicks, &mut Text)>,
 ) {
+    let now = change_tick.this_run();
+    let elapsed = time.map(|t| t.elapsed());
+    let log = log.as_deref();
+    for (ticks, mut text) in &mut ticks_rows {
+        let next = format_ticks_text(ticks.0, now, elapsed, log);
+        if text.0 != next {
+            text.0 = next;
+        }
+    }
+}
+
+/// Remembers the changed tick of a component the panel just wrote, so the write is not marked.
+pub(super) fn record_inspector_write(world: &mut World, entity: Entity, id: ComponentId) {
     let Some(ticks) = world
         .get_entity(entity)
         .ok()
@@ -72,7 +118,7 @@ pub(super) fn record_inspector_write(
         return;
     };
     if let Some(mut state) = world.get_resource_mut::<DetailsSyncState>() {
-        state.inspector_writes.insert((entity, key), ticks.changed);
+        state.inspector_writes.insert((entity, id), ticks.changed);
     }
 }
 
@@ -81,32 +127,26 @@ pub(super) fn record_inspector_write(
 pub(super) fn update_written_by_app(world: &mut World, entity: Entity) {
     let mut ticks_snapshot = Vec::new();
     if let Ok(entity_ref) = world.get_entity(entity) {
-        let component_ids: Vec<ComponentId> = entity_ref.archetype().iter_components().collect();
-        for id in component_ids {
+        for id in entity_ref.archetype().iter_components() {
             if let Some(ticks) = entity_ref.get_change_ticks_by_id(id) {
                 ticks_snapshot.push((id, ticks));
             }
         }
     }
-    let keyed_ticks: Vec<(ComponentKey, ComponentTicks)> = ticks_snapshot
-        .into_iter()
-        .map(|(id, ticks)| (ComponentKey::of(world, id), ticks))
-        .collect();
 
     let mut state = world.resource_mut::<DetailsSyncState>();
-    let mut changed = HashMap::default();
+    let mut changed = HashMap::with_capacity(ticks_snapshot.len());
     let mut written = HashSet::default();
-    for (key, ticks) in keyed_ticks {
+    for (id, ticks) in ticks_snapshot {
         let moved = state
             .changed
-            .get(&key)
+            .get(&id)
             .is_some_and(|last| *last != ticks.changed);
-        let by_inspector =
-            state.inspector_writes.get(&(entity, key.clone())) == Some(&ticks.changed);
+        let by_inspector = state.inspector_writes.get(&(entity, id)) == Some(&ticks.changed);
         if moved && !by_inspector {
-            written.insert(key.clone());
+            written.insert(id);
         }
-        changed.insert(key, ticks.changed);
+        changed.insert(id, ticks.changed);
     }
     state.changed = changed;
     state.inspector_writes.clear();
@@ -122,7 +162,11 @@ pub(super) fn spawn_ticks_row(
     let ticks = component.ticks?;
     let row = spawn_child_scene(world, group, ticks_row(ticks_text(world, ticks)))?;
     world.entity_mut(group).insert_child(1, row);
-    descendant_with::<InspectorDetailsTicks>(world, row)
+    let text = descendant_with::<Text>(world, row)?;
+    world
+        .entity_mut(text)
+        .insert(InspectorDetailsTicks(ticks));
+    Some(text)
 }
 
 /// Colors the write bar of `entity` as written or not.
@@ -192,7 +236,6 @@ fn ticks_row(text: String) -> impl Scene {
         }
         Children [
             @caption(text)
-            InspectorDetailsTicks
             TextLayout {
                 linebreak: LineBreak::NoWrap,
             }

@@ -606,11 +606,12 @@ fn edits_mark_sync_dirty_and_only_rejected_edits_bump_revert_revision() {
         sync.timer.reset();
         elapsed
     };
+    let kinds_id = app.world().component_id::<Kinds>().unwrap();
     let reverts = |app: &App| {
         app.world()
             .resource::<DetailsSyncState>()
             .revert_revisions
-            .get(Kinds::type_path())
+            .get(&kinds_id)
             .copied()
             .unwrap_or(0)
     };

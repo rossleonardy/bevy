@@ -49,9 +49,9 @@ use super::{
     },
     ticks::{UNWRITTEN_BAR, WRITE_BAR_WIDTH},
     walk::join,
-    ComponentDetails, DetailsItem, FieldEntry, FieldValue, InspectorField, InspectorFieldGroupBody,
-    InspectorFieldGroupToggle, InspectorFieldWidget, InspectorSegment, CARD_PADDING, CARD_RADIUS,
-    INDENT,
+    CardFieldRef, ComponentDetails, DetailsItem, FieldEntry, FieldValue, InspectorField,
+    InspectorFieldGroupBody, InspectorFieldGroupToggle, InspectorFieldWidget, InspectorSegment,
+    CARD_PADDING, CARD_RADIUS, INDENT,
 };
 use crate::{column_split::ColumnSplitLeading, entity_tree::InspectorUi};
 
@@ -66,6 +66,8 @@ pub(super) fn spawn_fields(
     component: &ComponentDetails,
     entries: &[FieldEntry],
     depth: usize,
+    base_index: usize,
+    out_refs: &mut Vec<CardFieldRef>,
 ) {
     let mut index = 0;
     while index < entries.len() {
@@ -78,20 +80,48 @@ pub(super) fn spawn_fields(
                 .count();
         let indent = entry.depth.saturating_sub(depth);
         if let Some(axes) = vector_axes(entry, &entries[index + 1..end]) {
-            spawn_vector_row(world, container, component, entry, axes, indent);
+            spawn_vector_row(
+                world,
+                container,
+                component,
+                entry,
+                axes,
+                indent,
+                base_index + index,
+                out_refs,
+            );
         } else if end > index + 1 && entry.value == FieldValue::Label(String::new()) {
             if let Some((block, body)) = spawn_field_group(world, container, &entry.label, indent) {
-                track_widget(world, component, entry, block, None, None);
+                track_widget(
+                    world,
+                    component,
+                    entry,
+                    base_index + index,
+                    block,
+                    None,
+                    None,
+                    out_refs,
+                );
                 spawn_fields(
                     world,
                     body,
                     component,
                     &entries[index + 1..end],
                     entry.depth + 1,
+                    base_index + index + 1,
+                    out_refs,
                 );
             }
         } else {
-            spawn_field_row(world, container, component, entry, indent);
+            spawn_field_row(
+                world,
+                container,
+                component,
+                entry,
+                indent,
+                base_index + index,
+                out_refs,
+            );
             index += 1;
             continue;
         }
@@ -99,23 +129,33 @@ pub(super) fn spawn_fields(
     }
 }
 
-/// Records [`InspectorFieldWidget`] metadata directly on `entity`.
+/// Records [`InspectorFieldWidget`] metadata directly on `entity` and appends a [`CardFieldRef`].
 fn track_widget(
     world: &mut World,
     component: &ComponentDetails,
     entry: &FieldEntry,
+    field_index: usize,
     entity: Entity,
     text: Option<Entity>,
     row: Option<Entity>,
+    out_refs: &mut Vec<CardFieldRef>,
 ) {
     if let Ok(mut ent) = world.get_entity_mut(entity) {
         ent.insert(InspectorFieldWidget {
             component: component.key.clone(),
             path: entry.path.clone(),
+            #[cfg(test)]
             text,
+            #[cfg(test)]
             row,
         });
     }
+    out_refs.push(CardFieldRef {
+        field_index,
+        widget: entity,
+        text,
+        row,
+    });
 }
 
 /// The names of the vector axes, and the color of the strip marking each one.
@@ -155,6 +195,8 @@ fn spawn_vector_row(
     entry: &FieldEntry,
     axes: &[FieldEntry],
     indent: usize,
+    entry_index: usize,
+    out_refs: &mut Vec<CardFieldRef>,
 ) {
     let row = world
         .spawn((
@@ -187,9 +229,9 @@ fn spawn_vector_row(
             ChildOf(row),
         ))
         .id();
-    track_widget(world, component, entry, row, None, None);
+    track_widget(world, component, entry, entry_index, row, None, None, out_refs);
 
-    for (axis_entry, (name, sigil)) in axes.iter().zip(AXES) {
+    for (axis_offset, (axis_entry, (name, sigil))) in axes.iter().zip(AXES).enumerate() {
         let Some(input) = spawn_number_input(world, inputs, axis_entry, Some(name), sigil) else {
             continue;
         };
@@ -198,7 +240,16 @@ fn spawn_vector_row(
             path: axis_entry.path.clone(),
         });
         apply_value(world, input, None, &axis_entry.value);
-        track_widget(world, component, axis_entry, input, None, Some(row));
+        track_widget(
+            world,
+            component,
+            axis_entry,
+            entry_index + 1 + axis_offset,
+            input,
+            None,
+            Some(row),
+            out_refs,
+        );
     }
 }
 
@@ -328,6 +379,8 @@ fn spawn_field_row(
     component: &ComponentDetails,
     entry: &FieldEntry,
     indent: usize,
+    entry_index: usize,
+    out_refs: &mut Vec<CardFieldRef>,
 ) -> Option<()> {
     let stacked = matches!(entry.value, FieldValue::Color(_));
     let row = world
@@ -389,9 +442,11 @@ fn spawn_field_row(
         world,
         component,
         entry,
+        entry_index,
         widget_entity,
         widget_text,
         Some(row),
+        out_refs,
     );
     Some(())
 }

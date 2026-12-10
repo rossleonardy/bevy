@@ -22,8 +22,8 @@ use bevy_ui::{
     JustifyContent, Node, Outline, Overflow, PositionType, Selected, UiRect, UiTransform,
 };
 use bevy_ui_widgets::{
-    ControlOrientation, FlatTreeView, MenuFocusSystem, ScrollArea, SelectedTreeItem, TreeItem,
-    TreeItemChildren, TreeItemToggle, TreeView,
+    ControlOrientation, FlatTreeSpacerBottom, FlatTreeSpacerTop, FlatTreeView, MenuFocusSystem,
+    ScrollArea, SelectedTreeItem, TreeItem, TreeItemChildren, TreeItemToggle, TreeView,
 };
 
 use crate::{
@@ -262,7 +262,21 @@ impl FeathersFlatTreeView {
                 ScrollArea
                 TreeItemChildren
                 Children [
+                    FlatTreeSpacerTop
+                    Node {
+                        display: Display::None,
+                        height: px(0),
+                        flex_shrink: 0.0,
+                    }
+                    --
                     {props.rows}
+                    --
+                    FlatTreeSpacerBottom
+                    Node {
+                        display: Display::None,
+                        height: px(0),
+                        flex_shrink: 0.0,
+                    }
                 ]
                 --
                 @FeathersScrollbar {

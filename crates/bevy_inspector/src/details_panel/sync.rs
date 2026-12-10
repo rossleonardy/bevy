@@ -14,11 +14,12 @@ use bevy_dev_tools::inspection::{
     extension_methods::WorldInspectionExtensionTrait,
 };
 use bevy_ecs::{
-    component::{Component, ComponentInfo},
+    change_detection::ComponentTicks,
+    component::{Component, ComponentId, ComponentInfo},
     entity::Entity,
     hierarchy::{ChildOf, Children},
     query::{Added, With},
-    reflect::AppTypeRegistry,
+    reflect::{AppTypeRegistry, ReflectComponent},
     resource::IsResource,
     schedule::{IntoScheduleConfigs, ScheduleConfigs, SystemSet},
     system::{Commands, IntoSystem, Query, Res, ResMut, ScheduleSystem},
@@ -48,22 +49,24 @@ use bevy_ui::{
     AlignItems, BoxShadow, Checked, Display, FlexDirection, JustifyContent, Node, Overflow, UiRect,
 };
 
+use bevy_utils::memory_size::MemorySize;
+
 use super::{
     annotations::FieldAnnotations,
     edit::same_value,
     entity_section::prepend_entity_section,
     inspector_details_toggled,
-    rows::{apply_value, descendant_with, set_text, spawn_fields, uses_segments},
+    rows::{apply_value, descendant_with, spawn_fields, uses_segments},
     store_column_splits,
     ticks::{
-        show_bar, spawn_ticks_row, ticks_text, update_written_by_app, InspectorDetailsTicks,
-        UNWRITTEN_BAR, WRITE_BAR_WIDTH,
+        show_bar, spawn_ticks_row, sync_details_ticks_text, update_written_by_app,
+        InspectorDetailsTicks, UNWRITTEN_BAR, WRITE_BAR_WIDTH,
     },
     walk::field_entries,
-    ComponentDetails, ComponentKey, DetailsCollapsed, DetailsColumnSplits, DetailsPanelSync,
-    DetailsSlot, DetailsSyncState, EmptyState, FieldEntry, FieldValue, InspectorDetailsBody,
-    InspectorDetailsComponent, InspectorDetailsFields, InspectorFieldWidget, RowLayout,
-    CARD_PADDING, CARD_RADIUS,
+    ComponentDetails, ComponentKey, DetailsCardRefs, DetailsCollapsed, DetailsColumnSplits,
+    DetailsPanelSync, DetailsSlot, DetailsSyncState, EmptyState, FieldEntry, FieldValue,
+    InspectorDetailsBody, InspectorDetailsComponent, InspectorDetailsFields, CARD_PADDING,
+    CARD_RADIUS,
 };
 use crate::{
     column_split::ColumnSplit, details_panel_visible, entity_tree::InspectorUi, sync_when_shown,
@@ -85,9 +88,7 @@ pub(crate) struct ComponentCardData {
     pub(crate) target: InspectableEntity,
     pub(crate) details: ComponentDetails,
     pub(crate) expanded: bool,
-    layout: Vec<RowLayout>,
     written: bool,
-    ticks_text: Option<String>,
     force_replace: bool,
     revert_revision: u64,
 }
@@ -102,6 +103,24 @@ pub(crate) enum DetailsItemKind {
 pub(crate) struct DetailsItem {
     id: DetailsItemId,
     pub(crate) kind: DetailsItemKind,
+}
+
+fn same_row_layout(a: &FieldEntry, b: &FieldEntry) -> bool {
+    a.path == b.path
+        && a.label == b.label
+        && a.depth == b.depth
+        && a.value.kind() == b.value.kind()
+        && a.limit == b.limit
+        && a.annotations == b.annotations
+        && a.unit_enum == b.unit_enum
+}
+
+fn same_fields_layout(a: &[FieldEntry], b: &[FieldEntry]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_row_layout(x, y))
+}
+
+fn ticks_pair(ticks: Option<ComponentTicks>) -> Option<(bevy_ecs::change_detection::Tick, bevy_ecs::change_detection::Tick)> {
+    ticks.map(|t| (t.added, t.changed))
 }
 
 impl DiffItem for DetailsItem {
@@ -120,12 +139,10 @@ impl DiffItem for DetailsItem {
                     && old.target == new.target
                     && old.expanded == new.expanded
                     && old.written == new.written
-                    && old.details.ticks.map(|t| (t.added, t.changed))
-                        == new.details.ticks.map(|t| (t.added, t.changed))
-                    && old.ticks_text == new.ticks_text
+                    && ticks_pair(old.details.ticks) == ticks_pair(new.details.ticks)
                     && old.details.name == new.details.name
                     && old.details.memory == new.details.memory
-                    && (!old.expanded || old.layout == new.layout)
+                    && (!old.expanded || same_fields_layout(&old.details.fields, &new.details.fields))
                     && old.details.fields.len() == new.details.fields.len()
                     && old
                         .details
@@ -145,14 +162,14 @@ impl DetailsCardHandler {
     fn spawn_item(
         &self,
         item: &DetailsItem,
-        changed_paths: Vec<String>,
+        changed_indices: Vec<usize>,
         commands: &mut Commands,
     ) -> Entity {
         let group = commands.spawn_scene(details_item_scene(item)).id();
         if let DetailsItemKind::Component(card) = &item.kind {
             let card = card.clone();
             commands.queue(move |world: &mut World| {
-                populate_group(world, group, &card, &changed_paths);
+                populate_group(world, group, &card, &changed_indices);
             });
         }
         group
@@ -178,8 +195,10 @@ impl DiffHandler<DetailsItem> for DetailsCardHandler {
             return None;
         };
 
+        let same_layout = same_fields_layout(&old_card.details.fields, &new_card.details.fields);
         let non_segmented_variant_changed = old_card.expanded
             && new_card.expanded
+            && same_layout
             && old_card
                 .details
                 .fields
@@ -195,45 +214,58 @@ impl DiffHandler<DetailsItem> for DetailsCardHandler {
             || old_card.expanded != new_card.expanded
             || (old_card.expanded && old_card.details.ticks.is_some())
                 != (new_card.expanded && new_card.details.ticks.is_some())
-            || (old_card.expanded && old_card.layout != new_card.layout)
+            || (old_card.expanded && !same_layout)
             || non_segmented_variant_changed;
 
-        let changed_paths: Vec<String> = new_card
-            .details
-            .fields
-            .iter()
-            .filter(|new_entry| {
-                old_card
-                    .details
-                    .fields
-                    .iter()
-                    .find(|old_entry| old_entry.path == new_entry.path)
-                    .is_some_and(|old_entry| !same_value(&old_entry.value, &new_entry.value))
-            })
-            .map(|entry| entry.path.clone())
-            .collect();
-
         if should_respawn {
-            self.remove(group, world, commands);
-            let marked = if new_card.written {
-                changed_paths
+            let changed_indices = if new_card.written {
+                if same_layout {
+                    old_card
+                        .details
+                        .fields
+                        .iter()
+                        .zip(&new_card.details.fields)
+                        .enumerate()
+                        .filter_map(|(idx, (o, n))| (!same_value(&o.value, &n.value)).then_some(idx))
+                        .collect()
+                } else {
+                    new_card
+                        .details
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, new_entry)| {
+                            old_card
+                                .details
+                                .fields
+                                .iter()
+                                .find(|old_entry| old_entry.path == new_entry.path)
+                                .is_some_and(|old_entry| !same_value(&old_entry.value, &new_entry.value))
+                                .then_some(idx)
+                        })
+                        .collect()
+                }
             } else {
                 Vec::new()
             };
-            return Some(self.spawn_item(new, marked, commands));
+            self.remove(group, world, commands);
+            return Some(self.spawn_item(new, changed_indices, commands));
         }
 
-        if old_card.ticks_text != new_card.ticks_text
-            && let Some(ticks_entity) = descendant_with::<InspectorDetailsTicks>(world, group)
-            && let Some(text) = new_card.ticks_text.clone()
+        let Some(refs) = world.get::<DetailsCardRefs>(group) else {
+            return None;
+        };
+
+        if ticks_pair(old_card.details.ticks) != ticks_pair(new_card.details.ticks)
+            && let (Some(ticks_entity), Some(new_ticks)) = (refs.ticks, new_card.details.ticks)
         {
-            commands.queue(move |world: &mut World| {
-                set_text(world, ticks_entity, text);
-            });
+            commands
+                .entity(ticks_entity)
+                .insert(InspectorDetailsTicks(new_ticks));
         }
 
         if old_card.written != new_card.written
-            && let Some(header) = descendant_with::<InspectorDetailsHeader>(world, group)
+            && let Some(header) = refs.header
         {
             let written = new_card.written;
             commands.queue(move |world: &mut World| {
@@ -242,37 +274,43 @@ impl DiffHandler<DetailsItem> for DetailsCardHandler {
         }
 
         if new_card.expanded {
-            let changed_set: HashSet<&str> = changed_paths.iter().map(String::as_str).collect();
             let revert_all = old_card.revert_revision != new_card.revert_revision;
-            let widgets = collect_card_widgets(world, group);
+            let update_bars = old_card.written || new_card.written;
             let mut value_updates: Vec<(Entity, Option<Entity>, FieldValue)> = Vec::new();
-            let mut bar_updates: Vec<(Entity, bool)> = Vec::new();
             let mut marked_rows: HashSet<Entity> = HashSet::new();
 
-            for (widget_entity, meta) in &widgets {
-                let path = meta.path.as_str();
-                let is_changed = changed_set.contains(path);
-                if (is_changed || revert_all)
-                    && let Some(entry) = new_card.details.fields.iter().find(|f| f.path == path)
-                {
-                    value_updates.push((*widget_entity, meta.text, entry.value.clone()));
+            for field_ref in &refs.fields {
+                let Some(new_entry) = new_card.details.fields.get(field_ref.field_index) else {
+                    continue;
+                };
+                let is_changed = old_card
+                    .details
+                    .fields
+                    .get(field_ref.field_index)
+                    .is_some_and(|old_entry| !same_value(&old_entry.value, &new_entry.value));
+                if is_changed || revert_all {
+                    value_updates.push((field_ref.widget, field_ref.text, new_entry.value.clone()));
                 }
                 if new_card.written
                     && is_changed
-                    && let Some(row) = meta.row
+                    && let Some(row) = field_ref.row
                 {
                     marked_rows.insert(row);
                 }
             }
 
-            let mut seen_rows: HashSet<Entity> = HashSet::new();
-            for (_, meta) in &widgets {
-                if let Some(row) = meta.row
-                    && seen_rows.insert(row)
-                {
-                    bar_updates.push((row, marked_rows.contains(&row)));
-                }
-            }
+            let bar_updates: Vec<(Entity, bool)> = if update_bars {
+                let mut seen_rows: HashSet<Entity> = HashSet::new();
+                refs.fields
+                    .iter()
+                    .filter_map(|field_ref| {
+                        let row = field_ref.row?;
+                        seen_rows.insert(row).then(|| (row, marked_rows.contains(&row)))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             if !value_updates.is_empty() || !bar_updates.is_empty() {
                 commands.queue(move |world: &mut World| {
@@ -302,6 +340,7 @@ pub(crate) fn details_panel_sync_systems() -> ScheduleConfigs<ScheduleSystem> {
                 read_details_items
                     .pipe(run_diff)
                     .pipe(apply_diff_with::<DetailsSlot, _, _>(DetailsCardHandler)),
+                sync_details_ticks_text,
             )
                 .chain()
                 .run_if(details_panel_due),
@@ -349,6 +388,7 @@ fn prepare_details_sync(world: &mut World) {
     let body = find_body(world);
     let selection = world.resource::<InspectorSelection>().0.clone();
     let selection_changed = world.resource::<DetailsSyncState>().selection != selection;
+    let registry_changed = world.is_resource_changed::<AppTypeRegistry>();
 
     let mut focused_reset = None;
     if selection_changed {
@@ -360,6 +400,12 @@ fn prepare_details_sync(world: &mut World) {
         state.selection = selection.clone();
         state.changed.clear();
         state.revert_revisions.clear();
+        state.cached_components.clear();
+    }
+    if registry_changed {
+        let mut state = world.resource_mut::<DetailsSyncState>();
+        state.cached_components.clear();
+        state.cached_keys.clear();
     }
 
     {
@@ -372,10 +418,130 @@ fn prepare_details_sync(world: &mut World) {
         && selected.source == InspectorSource::Local
     {
         update_written_by_app(world, selected.entity);
+        refresh_local_component_cache(world, selected.entity);
     } else {
         let mut state = world.resource_mut::<DetailsSyncState>();
         state.written.clear();
         state.inspector_writes.clear();
+        state.cached_components.clear();
+    }
+}
+
+fn refresh_local_component_cache(world: &mut World, entity: Entity) {
+    let is_resource_id = world.component_id::<IsResource>();
+    #[cfg(feature = "remote")]
+    let remote_components_id = world.component_id::<crate::remote::RemoteComponents>();
+
+    let Ok(entity_ref) = world.get_entity(entity) else {
+        world.resource_mut::<DetailsSyncState>().cached_components.clear();
+        return;
+    };
+
+    let current: Vec<(ComponentId, Option<ComponentTicks>)> = entity_ref
+        .archetype()
+        .iter_components()
+        .filter(|&id| {
+            if Some(id) == is_resource_id {
+                return false;
+            }
+            #[cfg(feature = "remote")]
+            if Some(id) == remote_components_id {
+                return false;
+            }
+            true
+        })
+        .map(|id| (id, entity_ref.get_change_ticks_by_id(id)))
+        .collect();
+
+    let current_ids: HashSet<ComponentId> = current.iter().map(|&(id, _)| id).collect();
+
+    let stale_or_missing: Vec<(ComponentId, Option<ComponentTicks>)> = {
+        let state = world.resource::<DetailsSyncState>();
+        current
+            .into_iter()
+            .filter(|&(id, ticks)| {
+                state
+                    .cached_components
+                    .get(&id)
+                    .is_none_or(|(cached_ticks, _)| ticks_pair(*cached_ticks) != ticks_pair(ticks))
+            })
+            .collect()
+    };
+
+    if stale_or_missing.is_empty() {
+        world
+            .resource_mut::<DetailsSyncState>()
+            .cached_components
+            .retain(|id, _| current_ids.contains(id));
+        return;
+    }
+
+    let Some(registry_res) = world.get_resource::<AppTypeRegistry>().cloned() else {
+        world.resource_mut::<DetailsSyncState>().cached_components.clear();
+        return;
+    };
+    let registry = registry_res.read();
+
+    let mut refreshed: Vec<(ComponentId, Option<ComponentTicks>, ComponentDetails)> =
+        Vec::with_capacity(stale_or_missing.len());
+    let mut new_keys: Vec<(ComponentId, ComponentKey)> = Vec::new();
+
+    if let Ok(entity_ref) = world.get_entity(entity) {
+        let cached_keys = &world.resource::<DetailsSyncState>().cached_keys;
+        for (id, ticks) in stale_or_missing {
+            let Some(info) = world.components().get_info(id) else {
+                continue;
+            };
+            let registration = info
+                .type_id()
+                .and_then(|type_id| registry.get(type_id));
+            let reflected = registration
+                .and_then(|reg| reg.data::<ReflectComponent>())
+                .and_then(|reflect_component| reflect_component.reflect(entity_ref));
+            let mut fields = reflected
+                .map(|value| field_entries(value, &registry))
+                .unwrap_or_default();
+            if !info.mutable() {
+                fields = fields.into_iter().map(FieldEntry::into_read_only).collect();
+            }
+            let display_name = FieldAnnotations::of_type(
+                reflected.and_then(PartialReflect::get_represented_type_info),
+            )
+            .display_name;
+            let key = if let Some(cached) = cached_keys.get(&id) {
+                cached.clone()
+            } else {
+                let k = ComponentKey::of(world, id);
+                new_keys.push((id, k.clone()));
+                k
+            };
+            let name = display_name
+                .map(ToString::to_string)
+                .unwrap_or_else(|| crate::component_short_name(world, id));
+            let memory = MemorySize::new(info.layout().size()).to_string();
+            refreshed.push((
+                id,
+                ticks,
+                ComponentDetails {
+                    key,
+                    name,
+                    memory,
+                    fields,
+                    ticks,
+                },
+            ));
+        }
+    }
+
+    let mut state = world.resource_mut::<DetailsSyncState>();
+    state
+        .cached_components
+        .retain(|id, _| current_ids.contains(id));
+    for (id, key) in new_keys {
+        state.cached_keys.insert(id, key);
+    }
+    for (id, ticks, details) in refreshed {
+        state.cached_components.insert(id, (ticks, details));
     }
 }
 
@@ -395,25 +561,47 @@ fn read_details_items(world: &World) -> Vec<DetailsItem> {
 
     let local = selected.source == InspectorSource::Local;
     let inspected = crate::world_to_inspect(world, &selected.source);
-    let mut components = inspect_components(inspected, Some(selected.clone()), local);
-    let empty = empty_state(inspected, Some(selected.entity), &components);
+
+    let mut keyed_components: Vec<(Option<ComponentId>, ComponentDetails)> = if local {
+        let mut entries: Vec<(Option<ComponentId>, ComponentDetails)> = state
+            .cached_components
+            .iter()
+            .map(|(&id, (_, details))| (Some(id), details.clone()))
+            .collect();
+        entries.sort_by(|(_, left), (_, right)| {
+            (&left.name, &left.key).cmp(&(&right.name, &right.key))
+        });
+        entries
+    } else {
+        inspect_components(inspected, Some(selected.clone()), false)
+            .into_iter()
+            .map(|details| (None, details))
+            .collect()
+    };
+
+    let empty = match selected.entity {
+        entity if inspected.get_entity(entity).is_err() => Some(EmptyState::Despawned),
+        _ if keyed_components.is_empty() => Some(EmptyState::NoComponents),
+        _ => None,
+    };
+
     if local && matches!(empty, None | Some(EmptyState::NoComponents)) {
-        prepend_entity_section(inspected, selected.entity, &mut components);
+        let mut section = Vec::with_capacity(1);
+        prepend_entity_section(inspected, selected.entity, &mut section);
+        if let Some(section_details) = section.into_iter().next() {
+            keyed_components.insert(0, (None, section_details));
+        }
     }
 
     let collapsed = world.resource::<DetailsCollapsed>();
 
-    let mut items = Vec::with_capacity(components.len() + usize::from(empty.is_some()));
-    for component in components {
+    let mut items = Vec::with_capacity(keyed_components.len() + usize::from(empty.is_some()));
+    for (component_id, component) in keyed_components {
         let expanded = !collapsed.is_collapsed(&component.key);
-        let is_written = state.written.contains(&component.key);
-        let ticks_display = component.ticks.map(|ticks| ticks_text(world, ticks));
-        let layout = component.fields.iter().map(RowLayout::new).collect();
+        let is_written = component_id.is_some_and(|id| state.written.contains(&id));
         let force_replace = state.focused_reset.as_ref() == Some(&component.key);
-        let revert_revision = state
-            .revert_revisions
-            .get(&component.key)
-            .copied()
+        let revert_revision = component_id
+            .and_then(|id| state.revert_revisions.get(&id).copied())
             .unwrap_or(0);
         let key = component.key.clone();
         items.push(DetailsItem {
@@ -422,9 +610,7 @@ fn read_details_items(world: &World) -> Vec<DetailsItem> {
                 target: selected.clone(),
                 details: component,
                 expanded,
-                layout,
                 written: is_written,
-                ticks_text: ticks_display,
                 force_replace,
                 revert_revision,
             }),
@@ -439,25 +625,6 @@ fn read_details_items(world: &World) -> Vec<DetailsItem> {
     }
 
     items
-}
-
-fn collect_card_widgets(world: &World, root: Entity) -> Vec<(Entity, InspectorFieldWidget)> {
-    let mut widgets = Vec::new();
-    let mut stack = alloc::vec![root];
-    while let Some(entity) = stack.pop() {
-        let Ok(entity_ref) = world.get_entity(entity) else {
-            continue;
-        };
-        if entity != root
-            && let Some(widget) = entity_ref.get::<InspectorFieldWidget>()
-        {
-            widgets.push((entity, widget.clone()));
-        }
-        if let Some(children) = entity_ref.get::<Children>() {
-            stack.extend(children.iter().rev().copied());
-        }
-    }
-    widgets
 }
 
 fn details_item_scene(item: &DetailsItem) -> Box<dyn Scene> {
@@ -593,35 +760,22 @@ pub(crate) fn inspect_components(
     components
 }
 
-/// The message to show instead of component groups, or `None` if there are groups to show.
-fn empty_state(
-    world: &World,
-    selection: Option<Entity>,
-    components: &[ComponentDetails],
-) -> Option<EmptyState> {
-    match selection {
-        None => Some(EmptyState::NoSelection),
-        Some(entity) if world.get_entity(entity).is_err() => Some(EmptyState::Despawned),
-        Some(_) if components.is_empty() => Some(EmptyState::NoComponents),
-        Some(_) => None,
-    }
-}
-
 /// Populates a newly spawned component group card with its toggle state, ticks row, column split,
-/// field rows, and initial write-bar highlights.
+/// field rows, local [`DetailsCardRefs`], and initial write-bar highlights.
 fn populate_group(
     world: &mut World,
     group: Entity,
     card: &ComponentCardData,
-    changed_paths: &[String],
+    changed_indices: &[usize],
 ) {
     let component = &card.details;
     let expanded = card.expanded;
-    if expanded {
-        spawn_ticks_row(world, group, component);
-    }
+    let ticks = expanded
+        .then(|| spawn_ticks_row(world, group, component))
+        .flatten();
 
-    if let Some(header) = descendant_with::<InspectorDetailsHeader>(world, group) {
+    let header = descendant_with::<InspectorDetailsHeader>(world, group);
+    if let Some(header) = header {
         show_bar(world, header, card.written);
     }
 
@@ -634,12 +788,22 @@ fn populate_group(
     }
 
     let Some(container) = descendant_with::<InspectorDetailsFields>(world, group) else {
+        world.entity_mut(group).insert(DetailsCardRefs {
+            header,
+            ticks,
+            fields: Vec::new(),
+        });
         return;
     };
     if !expanded {
         if let Some(mut node) = world.get_mut::<Node>(container) {
             node.display = Display::None;
         }
+        world.entity_mut(group).insert(DetailsCardRefs {
+            header,
+            ticks,
+            fields: Vec::new(),
+        });
         return;
     }
 
@@ -657,20 +821,25 @@ fn populate_group(
             .insert((InspectorDetailsComponent(component.key.clone()), split));
     }
 
-    spawn_fields(world, container, component, &component.fields, 0);
+    let mut fields = Vec::with_capacity(component.fields.len());
+    spawn_fields(world, container, component, &component.fields, 0, 0, &mut fields);
 
-    if card.written && !changed_paths.is_empty() {
-        let changed_set: HashSet<&str> = changed_paths.iter().map(String::as_str).collect();
-        let rows_to_mark: Vec<Entity> = collect_card_widgets(world, group)
-            .into_iter()
-            .filter_map(|(_, meta)| {
-                (changed_set.contains(meta.path.as_str())).then_some(meta.row?)
-            })
-            .collect();
-        for row in rows_to_mark {
-            show_bar(world, row, true);
+    if card.written && !changed_indices.is_empty() {
+        let changed_set: HashSet<usize> = changed_indices.iter().copied().collect();
+        for field_ref in &fields {
+            if changed_set.contains(&field_ref.field_index)
+                && let Some(row) = field_ref.row
+            {
+                show_bar(world, row, true);
+            }
         }
     }
+
+    world.entity_mut(group).insert(DetailsCardRefs {
+        header,
+        ticks,
+        fields,
+    });
 }
 
 #[derive(Component, Debug, Default, Clone, Copy)]

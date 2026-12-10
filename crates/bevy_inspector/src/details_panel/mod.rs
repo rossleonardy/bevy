@@ -56,9 +56,11 @@ use bevy_platform::{
 };
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_scene::{bsn, Scene};
+#[cfg(test)]
+use bevy_ui::diff::DiffData;
 use bevy_ui::{
-    diff::{DiffData, DiffSlot},
-    percent, px, AlignItems, Display, FlexDirection, Node, Overflow, PositionType, UiRect,
+    diff::DiffSlot, percent, px, AlignItems, Display, FlexDirection, Node, Overflow, PositionType,
+    UiRect,
 };
 use bevy_ui_widgets::{ControlOrientation, NumericRange, NumericValue, ScrollArea, ValueChange};
 use bevy_utils::prelude::DebugName;
@@ -307,8 +309,28 @@ impl FieldEntry {
 pub(crate) struct InspectorFieldWidget {
     pub(crate) component: ComponentKey,
     pub(crate) path: String,
+    #[cfg(test)]
     pub(crate) text: Option<Entity>,
+    #[cfg(test)]
     pub(crate) row: Option<Entity>,
+}
+
+/// A local reference from a component card entity to one of its spawned field widgets.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CardFieldRef {
+    pub(super) field_index: usize,
+    pub(super) widget: Entity,
+    pub(super) text: Option<Entity>,
+    pub(super) row: Option<Entity>,
+}
+
+/// Local references stored directly on each spawned component card entity, avoiding full UI
+/// subtree traversals during in-place updates.
+#[derive(Component, Debug, Default, Clone)]
+pub(super) struct DetailsCardRefs {
+    pub(super) header: Option<Entity>,
+    pub(super) ticks: Option<Entity>,
+    pub(super) fields: Vec<CardFieldRef>,
 }
 
 /// A component of the inspected entity, with its fields flattened into rows.
@@ -320,32 +342,6 @@ pub(crate) struct ComponentDetails {
     pub(crate) memory: String,
     pub(crate) fields: Vec<FieldEntry>,
     pub(crate) ticks: Option<ComponentTicks>,
-}
-
-/// The parts of a field row that decide which widgets it is spawned with.
-#[derive(Debug, Clone, PartialEq)]
-struct RowLayout {
-    path: String,
-    label: String,
-    depth: usize,
-    kind: FieldKind,
-    limit: Option<NumericRange>,
-    annotations: FieldAnnotations,
-    unit_enum: bool,
-}
-
-impl RowLayout {
-    fn new(entry: &FieldEntry) -> Self {
-        Self {
-            path: entry.path.clone(),
-            label: entry.label.clone(),
-            depth: entry.depth,
-            kind: entry.value.kind(),
-            limit: entry.limit.clone(),
-            annotations: entry.annotations.clone(),
-            unit_enum: entry.unit_enum,
-        }
-    }
 }
 
 /// Why the details panel shows a message instead of component groups.
@@ -371,11 +367,13 @@ impl EmptyState {
 pub(crate) struct DetailsSyncState {
     pub(crate) selection: Option<InspectableEntity>,
     pub(crate) body: Option<Entity>,
-    pub(crate) changed: HashMap<ComponentKey, Tick>,
-    pub(crate) inspector_writes: HashMap<(Entity, ComponentKey), Tick>,
-    pub(crate) written: HashSet<ComponentKey>,
+    pub(crate) changed: HashMap<ComponentId, Tick>,
+    pub(crate) inspector_writes: HashMap<(Entity, ComponentId), Tick>,
+    pub(crate) written: HashSet<ComponentId>,
     pub(crate) focused_reset: Option<ComponentKey>,
-    pub(crate) revert_revisions: HashMap<ComponentKey, u64>,
+    pub(crate) revert_revisions: HashMap<ComponentId, u64>,
+    pub(crate) cached_components: HashMap<ComponentId, (Option<ComponentTicks>, ComponentDetails)>,
+    pub(crate) cached_keys: HashMap<ComponentId, ComponentKey>,
 }
 
 /// Finds the widget entity displaying the field at `path` of the component with type path
@@ -388,6 +386,7 @@ pub fn find_details_widget(world: &World, component: &str, path: &str) -> Option
 }
 
 /// Finds the component group card entity for `component`, if one is currently spawned.
+#[cfg(test)]
 pub(crate) fn find_details_group(world: &World, component: &str) -> Option<Entity> {
     world.iter_entities().find_map(|entity_ref| {
         let data = entity_ref.get::<DiffData<DetailsItem>>()?;

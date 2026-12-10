@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use accesskit::Role;
 use bevy_a11y::AccessibilityNode;
 use bevy_app::{App, Plugin, PostUpdate};
@@ -26,7 +28,11 @@ use bevy_input_focus::{
 };
 use bevy_picking::{events::PointerClick, pointer::PointerButton};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
-use bevy_ui::{Expandable, Expanded, InteractionDisabled, Selectable, Selected, UiSystems};
+use bevy_ui::{
+    diff::{DiffCount, DiffRange},
+    px, ComputedNode, Display, Expandable, Expanded, InteractionDisabled, Node, ScrollPosition,
+    Selectable, Selected, UiSystems,
+};
 
 /// Determines how many rows of a [`TreeView`] may be selected at once.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Reflect)]
@@ -71,6 +77,107 @@ pub struct FlatTreeView {
     /// Top-to-bottom order of this tree's visible rows, refreshed in `PostUpdate` when the tree changes.
     pub visible_rows: Vec<Entity>,
 }
+
+/// Layout-based viewport windowing state for a [`FlatTreeView`].
+///
+/// Tracks the scroll container's visible height and vertical scroll offset (in logical pixels)
+/// alongside a fixed `row_height` and `overscan` count. Implements [`DiffRange`] and [`DiffCount`]
+/// so it can be plugged directly into [`bevy_ui::diff::count_into_component`] and
+/// [`bevy_ui::diff::window`].
+///
+/// When `row_height <= 0.0` or `viewport_height <= 0.0` (e.g. before layout has run),
+/// [`DiffRange::range`] falls back to `0..len`.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Reflect)]
+#[reflect(Component, Default, Clone, PartialEq)]
+pub struct FlatTreeViewport {
+    /// Height of a single row (including vertical row gap) in logical pixels.
+    pub row_height: f32,
+    /// Extra rows kept mounted above and below the visible viewport to prevent blank flashes while scrolling.
+    pub overscan: usize,
+    /// Latest measured visible height of the scroll container in logical pixels (`0.0` until layout runs).
+    pub viewport_height: f32,
+    /// Latest vertical scroll offset of the scroll container in logical pixels.
+    pub scroll_y: f32,
+    /// Total number of logical rows before windowing (used to size top and bottom spacers).
+    pub total_rows: usize,
+}
+
+impl Default for FlatTreeViewport {
+    fn default() -> Self {
+        Self {
+            row_height: 0.0,
+            overscan: 8,
+            viewport_height: 0.0,
+            scroll_y: 0.0,
+            total_rows: 0,
+        }
+    }
+}
+
+impl FlatTreeViewport {
+    /// Creates a new viewport windowing configuration with the given logical `row_height`.
+    pub fn new(row_height: f32) -> Self {
+        Self {
+            row_height,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the number of extra rows kept mounted above and below the visible viewport.
+    pub fn with_overscan(mut self, overscan: usize) -> Self {
+        self.overscan = overscan;
+        self
+    }
+
+    /// Computes `(top_spacer_height, bottom_spacer_height)` in logical pixels for `total` logical rows.
+    pub fn spacer_heights(&self, total: usize) -> (f32, f32) {
+        if self.row_height <= 0.0 || self.viewport_height <= 0.0 || total == 0 {
+            return (0.0, 0.0);
+        }
+        let range = self.range(total);
+        let top = range.start as f32 * self.row_height;
+        let bottom = total.saturating_sub(range.end) as f32 * self.row_height;
+        (top, bottom)
+    }
+
+    /// Returns the vertical scroll offset in logical pixels for the logical row at `index`.
+    pub fn row_offset_y(&self, index: usize) -> f32 {
+        index as f32 * self.row_height
+    }
+}
+
+impl DiffRange for FlatTreeViewport {
+    fn range(&self, len: usize) -> Range<usize> {
+        if self.row_height <= 0.0 || self.viewport_height <= 0.0 || len == 0 {
+            return 0..len;
+        }
+        let first_visible = (self.scroll_y.max(0.0) / self.row_height).floor() as usize;
+        let visible_count = (self.viewport_height / self.row_height).ceil() as usize + 1;
+        let start = first_visible.saturating_sub(self.overscan).min(len);
+        let end = (first_visible + visible_count + self.overscan).min(len);
+        start..end
+    }
+}
+
+impl DiffCount for FlatTreeViewport {
+    fn count(&self) -> usize {
+        self.total_rows
+    }
+
+    fn set_count(&mut self, count: usize) {
+        self.total_rows = count;
+    }
+}
+
+/// Marker for the top spacer node inside a virtualized [`FlatTreeView`] scroll container.
+#[derive(Component, Debug, Default, Clone, Copy, Reflect)]
+#[reflect(Component, Default, Clone)]
+pub struct FlatTreeSpacerTop;
+
+/// Marker for the bottom spacer node inside a virtualized [`FlatTreeView`] scroll container.
+#[derive(Component, Debug, Default, Clone, Copy, Reflect)]
+#[reflect(Component, Default, Clone)]
+pub struct FlatTreeSpacerBottom;
 
 /// The selected [`TreeItem`] within a [`TreeView`]. The referenced entity must be an enabled row
 /// of that tree; missing, stale, disabled, and unrelated entities count as no selection.
@@ -676,6 +783,88 @@ fn update_visible_rows(
                 &mut visible_rows_buffer,
             );
             nested.visible_rows = visible_rows_buffer;
+        }
+    }
+}
+
+/// Copies each [`FlatTreeView`]'s scroll container [`ComputedNode`] height and [`ScrollPosition`]
+/// into its [`FlatTreeViewport`] component, marking it changed only when values differ.
+pub fn sync_flat_tree_viewport(
+    mut trees: Query<(Entity, &mut FlatTreeViewport, Option<&Children>), With<FlatTreeView>>,
+    containers: Query<
+        (&ComputedNode, Option<&ScrollPosition>),
+        Or<(With<TreeItemChildren>, With<FlatTreeView>)>,
+    >,
+) {
+    for (tree, mut viewport, children) in &mut trees {
+        let container = children
+            .and_then(|c| c.iter().copied().find(|&child| containers.contains(child)))
+            .unwrap_or(tree);
+        let Ok((computed, scroll)) = containers.get(container) else {
+            continue;
+        };
+        let visible_height = computed.size().y * computed.inverse_scale_factor;
+        let scroll_y = scroll.map(|s| s.0.y).unwrap_or(0.0);
+        if viewport.viewport_height != visible_height || viewport.scroll_y != scroll_y {
+            viewport.viewport_height = visible_height;
+            viewport.scroll_y = scroll_y;
+        }
+    }
+}
+
+/// Updates the [`FlatTreeSpacerTop`] and [`FlatTreeSpacerBottom`] heights inside each
+/// [`FlatTreeView`] scroll container to match its [`FlatTreeViewport`].
+pub fn sync_flat_tree_spacers(
+    trees: Query<(Entity, &FlatTreeViewport, Option<&Children>), (With<FlatTreeView>, Changed<FlatTreeViewport>)>,
+    children_query: Query<&Children>,
+    mut top_spacers: Query<&mut Node, (With<FlatTreeSpacerTop>, bevy_ecs::query::Without<FlatTreeSpacerBottom>)>,
+    mut bottom_spacers: Query<&mut Node, (With<FlatTreeSpacerBottom>, bevy_ecs::query::Without<FlatTreeSpacerTop>)>,
+) {
+    for (tree, viewport, tree_children) in &trees {
+        let (top_h, bottom_h) = viewport.spacer_heights(viewport.total_rows);
+        let container = tree_children
+            .and_then(|c| {
+                c.iter().copied().find(|&child| {
+                    children_query.get(child).is_ok_and(|grand| {
+                        grand
+                            .iter()
+                            .copied()
+                            .any(|g| top_spacers.contains(g) || bottom_spacers.contains(g))
+                    })
+                })
+            })
+            .unwrap_or(tree);
+        let Ok(container_children) = children_query.get(container) else {
+            continue;
+        };
+        for &child in container_children.iter() {
+            if let Ok(mut node) = top_spacers.get_mut(child) {
+                let target_height = px(top_h);
+                let target_display = if top_h > 0.0 {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+                if node.height != target_height {
+                    node.height = target_height;
+                }
+                if node.display != target_display {
+                    node.display = target_display;
+                }
+            } else if let Ok(mut node) = bottom_spacers.get_mut(child) {
+                let target_height = px(bottom_h);
+                let target_display = if bottom_h > 0.0 {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+                if node.height != target_height {
+                    node.height = target_height;
+                }
+                if node.display != target_display {
+                    node.display = target_display;
+                }
+            }
         }
     }
 }
@@ -1705,5 +1894,83 @@ mod tests {
             Some(root_b)
         );
         assert!(app.world().entity(root_b).contains::<Selected>());
+    }
+
+    #[test]
+    fn flat_tree_viewport_range_and_spacers() {
+        let mut vp = FlatTreeViewport::new(20.0).with_overscan(2);
+        // Unlaid-out viewport falls back to full range and zero spacers
+        assert_eq!(vp.range(100), 0..100);
+        assert_eq!(vp.spacer_heights(100), (0.0, 0.0));
+
+        // 100px tall viewport at top -> first_visible=0, visible_count=6, overscan=2 -> 0..8
+        vp.viewport_height = 100.0;
+        assert_eq!(vp.range(100), 0..8);
+        assert_eq!(vp.spacer_heights(100), (0.0, 92.0 * 20.0));
+
+        // Scrolled to 500px -> first_visible=25, range=23..33
+        vp.scroll_y = 500.0;
+        assert_eq!(vp.range(100), 23..33);
+        assert_eq!(vp.spacer_heights(100), (23.0 * 20.0, 67.0 * 20.0));
+
+        // Scrolled past end clamps cleanly
+        vp.scroll_y = 1950.0;
+        assert_eq!(vp.range(100), 95..100);
+        assert_eq!(vp.spacer_heights(100), (95.0 * 20.0, 0.0));
+    }
+
+    #[test]
+    fn sync_flat_tree_viewport_and_spacers_update_nodes() {
+        let mut app = App::new();
+        app.add_systems(
+            PostUpdate,
+            (sync_flat_tree_viewport, sync_flat_tree_spacers).chain(),
+        );
+
+        let tree = app
+            .world_mut()
+            .spawn((
+                FlatTreeView::default(),
+                FlatTreeViewport {
+                    row_height: 20.0,
+                    overscan: 2,
+                    total_rows: 100,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let scroll = app
+            .world_mut()
+            .spawn((
+                TreeItemChildren,
+                ComputedNode {
+                    size: Vec2::new(200.0, 100.0),
+                    ..Default::default()
+                },
+                ScrollPosition(Vec2::new(0.0, 400.0)),
+                ChildOf(tree),
+            ))
+            .id();
+        let top = app
+            .world_mut()
+            .spawn((FlatTreeSpacerTop, Node::default(), ChildOf(scroll)))
+            .id();
+        let bottom = app
+            .world_mut()
+            .spawn((FlatTreeSpacerBottom, Node::default(), ChildOf(scroll)))
+            .id();
+
+        app.update();
+
+        let vp = app.world().get::<FlatTreeViewport>(tree).unwrap();
+        assert_eq!(vp.viewport_height, 100.0);
+        assert_eq!(vp.scroll_y, 400.0);
+        // first_visible=20, visible_count=6, overscan=2 -> 18..28
+        let top_node = app.world().get::<Node>(top).unwrap();
+        let bottom_node = app.world().get::<Node>(bottom).unwrap();
+        assert_eq!(top_node.display, Display::Flex);
+        assert_eq!(top_node.height, px(18.0 * 20.0));
+        assert_eq!(bottom_node.display, Display::Flex);
+        assert_eq!(bottom_node.height, px(72.0 * 20.0));
     }
 }
