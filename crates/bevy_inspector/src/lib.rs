@@ -77,10 +77,12 @@ use crate::details_panel::{
     apply_field_edit, record_tick_time, store_column_splits, sync_details_panel, DetailsCollapsed,
     DetailsColumnSplits, DetailsIndex, DetailsPanelSync, InspectorDetailsBody, TickLog,
 };
+#[cfg(feature = "remote")]
+use crate::entity_tree::EntityTreeSyncSystems;
 use crate::entity_tree::{
-    reveal_in_tree, sync_entity_tree, sync_entity_tree_filter_input, update_tree_guides,
-    EntityTreeFilter, EntityTreeFilterState, EntityTreeSync, InspectorEntityRow,
-    InspectorHeaderRow, InspectorTreeView, TreeReveal, TreeRowIndex,
+    entity_tree_sync_systems, sync_entity_tree_filter_input, update_tree_guides,
+    EntityTreeExpanded, EntityTreeFilter, EntityTreeFilterState, EntityTreeSync,
+    InspectorEntityRow, InspectorHeaderRow, InspectorTreeView, TreeReveal, TreeRowIndex,
 };
 use crate::overlay::{InspectorOverlay, InspectorPanels};
 use crate::picking::pick_for_inspector;
@@ -487,6 +489,7 @@ impl Plugin for InspectorPlugin {
             .init_resource::<InspectorMode>()
             .init_resource::<TreeRowIndex>()
             .init_resource::<EntityTreeSync>()
+            .init_resource::<EntityTreeExpanded>()
             .init_resource::<EntityTreeFilter>()
             .init_resource::<EntityTreeFilterState>()
             .init_resource::<TreeReveal>()
@@ -518,13 +521,7 @@ impl Plugin for InspectorPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    (
-                        entity_tree_visible.pipe(sync_when_shown::<InspectorTreeView>),
-                        (sync_entity_tree, reveal_in_tree)
-                            .chain()
-                            .run_if(entity_tree_visible),
-                    )
-                        .chain(),
+                    entity_tree_sync_systems(),
                     resource_list_sync_systems(),
                     show_selection_in_lists.run_if(
                         resource_changed::<InspectorSelection>
@@ -576,7 +573,7 @@ impl Plugin for InspectorPlugin {
                     remote::sync_remote_worlds,
                 )
                     .chain()
-                    .before(sync_entity_tree)
+                    .before(EntityTreeSyncSystems)
                     .before(sync_details_panel),
             )
             .add_systems(

@@ -55,14 +55,14 @@ impl<T: DiffItem> DiffItem for Indexed<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TreeItem<T> {
+pub struct DiffTreeItem<T> {
     pub data: T,
-    pub children: Vec<TreeItem<T>>,
+    pub children: Vec<DiffTreeItem<T>>,
     pub expanded: bool,
 }
 
-impl<T> TreeItem<T> {
-    pub fn new(data: T, children: Vec<TreeItem<T>>) -> Self {
+impl<T> DiffTreeItem<T> {
+    pub fn new(data: T, children: Vec<DiffTreeItem<T>>) -> Self {
         Self {
             data,
             children,
@@ -80,7 +80,7 @@ impl<T> TreeItem<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deref, DerefMut)]
-pub struct FlatTreeItem<T> {
+pub struct FlatDiffTreeItem<T> {
     #[deref]
     pub data: T,
     pub depth: usize,
@@ -88,7 +88,7 @@ pub struct FlatTreeItem<T> {
     pub expanded: bool,
 }
 
-impl<T: DiffItem> DiffItem for FlatTreeItem<T> {
+impl<T: DiffItem> DiffItem for FlatDiffTreeItem<T> {
     type Id = T::Id;
 
     fn id(&self) -> &Self::Id {
@@ -416,7 +416,7 @@ where
 // --- Tree Operators ---
 
 fn sort_items_recursive<T>(
-    items: &mut [TreeItem<T>],
+    items: &mut [DiffTreeItem<T>],
     cmp: &mut impl FnMut(&T, &T) -> Ordering,
 ) {
     items.sort_by(|a, b| cmp(&a.data, &b.data));
@@ -427,29 +427,30 @@ fn sort_items_recursive<T>(
 
 pub fn sort_siblings<T>(
     mut cmp: impl FnMut(&T, &T) -> Ordering + Send + Sync + 'static,
-) -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+) -> impl System<In = In<Vec<DiffTreeItem<T>>>, Out = Vec<DiffTreeItem<T>>>
 where
     T: 'static,
 {
-    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>| {
+    IntoSystem::into_system(move |In(mut items): In<Vec<DiffTreeItem<T>>>| {
         sort_items_recursive(&mut items, &mut cmp);
         items
     })
 }
 
-pub fn sort_siblings_with_res<R, T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+pub fn sort_siblings_with_res<R, T>(
+) -> impl System<In = In<Vec<DiffTreeItem<T>>>, Out = Vec<DiffTreeItem<T>>>
 where
     R: Resource + DiffSort<T>,
     T: 'static,
 {
-    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>, res: Res<R>| {
+    IntoSystem::into_system(move |In(mut items): In<Vec<DiffTreeItem<T>>>, res: Res<R>| {
         sort_items_recursive(&mut items, &mut |a, b| res.compare(a, b));
         items
     })
 }
 
 fn filter_items_recursive<T>(
-    items: &mut Vec<TreeItem<T>>,
+    items: &mut Vec<DiffTreeItem<T>>,
     predicate: &mut impl FnMut(&T) -> bool,
 ) {
     items.retain_mut(|item| {
@@ -460,29 +461,30 @@ fn filter_items_recursive<T>(
 
 pub fn filter_tree<T>(
     mut predicate: impl FnMut(&T) -> bool + Send + Sync + 'static,
-) -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+) -> impl System<In = In<Vec<DiffTreeItem<T>>>, Out = Vec<DiffTreeItem<T>>>
 where
     T: 'static,
 {
-    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>| {
+    IntoSystem::into_system(move |In(mut items): In<Vec<DiffTreeItem<T>>>| {
         filter_items_recursive(&mut items, &mut predicate);
         items
     })
 }
 
-pub fn filter_tree_with_res<R, T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+pub fn filter_tree_with_res<R, T>(
+) -> impl System<In = In<Vec<DiffTreeItem<T>>>, Out = Vec<DiffTreeItem<T>>>
 where
     R: Resource + DiffFilter<T>,
     T: 'static,
 {
-    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>, res: Res<R>| {
+    IntoSystem::into_system(move |In(mut items): In<Vec<DiffTreeItem<T>>>, res: Res<R>| {
         filter_items_recursive(&mut items, &mut |item| res.matches(item));
         items
     })
 }
 
 fn apply_expanded_recursive<T>(
-    items: &mut [TreeItem<T>],
+    items: &mut [DiffTreeItem<T>],
     is_expanded: &mut impl FnMut(&T) -> bool,
 ) {
     for item in items {
@@ -491,22 +493,27 @@ fn apply_expanded_recursive<T>(
     }
 }
 
-pub fn expand_collapse<R, T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+pub fn expand_collapse<R, T>(
+) -> impl System<In = In<Vec<DiffTreeItem<T>>>, Out = Vec<DiffTreeItem<T>>>
 where
     R: Resource + DiffExpanded<T>,
     T: 'static,
 {
-    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>, res: Res<R>| {
+    IntoSystem::into_system(move |In(mut items): In<Vec<DiffTreeItem<T>>>, res: Res<R>| {
         apply_expanded_recursive(&mut items, &mut |item| res.is_expanded(item));
         items
     })
 }
 
-fn flatten_recursive<T>(items: Vec<TreeItem<T>>, depth: usize, out: &mut Vec<FlatTreeItem<T>>) {
+fn flatten_recursive<T>(
+    items: Vec<DiffTreeItem<T>>,
+    depth: usize,
+    out: &mut Vec<FlatDiffTreeItem<T>>,
+) {
     for item in items {
         let has_children = !item.children.is_empty();
         let expanded = item.expanded;
-        out.push(FlatTreeItem {
+        out.push(FlatDiffTreeItem {
             data: item.data,
             depth,
             has_children,
@@ -518,11 +525,12 @@ fn flatten_recursive<T>(items: Vec<TreeItem<T>>, depth: usize, out: &mut Vec<Fla
     }
 }
 
-pub fn flatten_tree<T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<FlatTreeItem<T>>>
+pub fn flatten_tree<T>(
+) -> impl System<In = In<Vec<DiffTreeItem<T>>>, Out = Vec<FlatDiffTreeItem<T>>>
 where
     T: 'static,
 {
-    IntoSystem::into_system(move |In(items): In<Vec<TreeItem<T>>>| {
+    IntoSystem::into_system(move |In(items): In<Vec<DiffTreeItem<T>>>| {
         let mut out = Vec::new();
         flatten_recursive(items, 0, &mut out);
         out
@@ -686,27 +694,30 @@ mod tests {
     }
 
     #[derive(Resource, Default)]
-    struct TreeSource(Vec<TreeItem<String>>);
+    struct TreeSource(Vec<DiffTreeItem<String>>);
 
     #[derive(Resource, Default)]
-    struct FlatOut(Vec<FlatTreeItem<String>>);
+    struct FlatOut(Vec<FlatDiffTreeItem<String>>);
 
     #[test]
     fn tree_operators_sort_filter_expand_and_flatten() {
         let mut app = App::new();
         app.insert_resource(TreeSource(vec![
-            TreeItem::new(
+            DiffTreeItem::new(
                 "root_b".into(),
-                vec![TreeItem::leaf("b_2".into()), TreeItem::leaf("b_1".into())],
-            ),
-            TreeItem::new(
-                "root_a".into(),
                 vec![
-                    TreeItem::leaf("a_match".into()),
-                    TreeItem::leaf("a_other".into()),
+                    DiffTreeItem::leaf("b_2".into()),
+                    DiffTreeItem::leaf("b_1".into()),
                 ],
             ),
-            TreeItem::new("root_c".into(), vec![TreeItem::leaf("c_match".into())]),
+            DiffTreeItem::new(
+                "root_a".into(),
+                vec![
+                    DiffTreeItem::leaf("a_match".into()),
+                    DiffTreeItem::leaf("a_other".into()),
+                ],
+            ),
+            DiffTreeItem::new("root_c".into(), vec![DiffTreeItem::leaf("c_match".into())]),
         ]))
         .insert_resource(TreeFilter("match".into()))
         .insert_resource(ExpandedNames(vec!["root_a".into()]))
@@ -718,9 +729,11 @@ mod tests {
                 .pipe(filter_tree_with_res::<TreeFilter, _>())
                 .pipe(expand_collapse::<ExpandedNames, _>())
                 .pipe(flatten_tree())
-                .pipe(|In(flat): In<Vec<FlatTreeItem<String>>>, mut out: ResMut<FlatOut>| {
-                    out.0 = flat;
-                }),
+                .pipe(
+                    |In(flat): In<Vec<FlatDiffTreeItem<String>>>, mut out: ResMut<FlatOut>| {
+                        out.0 = flat;
+                    },
+                ),
         );
 
         app.update();
@@ -729,19 +742,19 @@ mod tests {
         assert_eq!(
             app.world().resource::<FlatOut>().0,
             vec![
-                FlatTreeItem {
+                FlatDiffTreeItem {
                     data: "root_a".into(),
                     depth: 0,
                     has_children: true,
                     expanded: true,
                 },
-                FlatTreeItem {
+                FlatDiffTreeItem {
                     data: "a_match".into(),
                     depth: 1,
                     has_children: false,
                     expanded: false,
                 },
-                FlatTreeItem {
+                FlatDiffTreeItem {
                     data: "root_c".into(),
                     depth: 0,
                     has_children: true,

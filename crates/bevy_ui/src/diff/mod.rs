@@ -65,6 +65,11 @@ impl<R: Relationship> DiffSlot<R> {
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
+
+    pub fn clear(&mut self) {
+        self.initialized = false;
+        self.rows.clear();
+    }
 }
 
 fn cleanup_diff_slot<R: Relationship>(mut world: DeferredWorld, context: HookContext) {

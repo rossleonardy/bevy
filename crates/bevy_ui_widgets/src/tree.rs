@@ -56,6 +56,22 @@ pub struct TreeView {
     pub visible_rows: Vec<Entity>,
 }
 
+/// Headless flat tree-view behavior and policy.
+///
+/// Unlike [`TreeView`], rows live flat inside the tree (or a direct [`TreeItemChildren`]
+/// container such as a scroll area) with explicit [`TreeItem::level`] values. The caller controls
+/// which descendant rows are present when rows expand or collapse, enabling keyed diffing and
+/// scroll virtualization while preserving tree selection, focus, and keyboard navigation.
+#[derive(Component, Debug, Default, Clone, PartialEq, Reflect)]
+#[require(AccessibilityNode(accesskit::Node::new(Role::Tree)), SelectedTreeItem)]
+#[reflect(Component, Default, Clone, PartialEq)]
+pub struct FlatTreeView {
+    /// How many rows may be selected at once.
+    pub selection: TreeSelectionMode,
+    /// Top-to-bottom order of this tree's visible rows, refreshed in `PostUpdate` when the tree changes.
+    pub visible_rows: Vec<Entity>,
+}
+
 /// The selected [`TreeItem`] within a [`TreeView`]. The referenced entity must be an enabled row
 /// of that tree; missing, stale, disabled, and unrelated entities count as no selection.
 #[derive(Component, FromTemplate, Debug, Default, PartialEq, Eq, Reflect)]
@@ -142,7 +158,7 @@ impl Plugin for TreePlugin {
 /// Observer that applies row selection requests to [`SelectedTreeItem`].
 pub fn tree_view_self_update(
     change: On<crate::ValueChange<Option<Entity>>>,
-    trees: Query<(), With<TreeView>>,
+    trees: Query<(), Or<(With<TreeView>, With<FlatTreeView>)>>,
     mut commands: Commands,
 ) {
     if trees.contains(change.source) {
@@ -173,6 +189,51 @@ pub fn tree_view_expand_self_update(
 
 type RowQuery<'w, 's> = Query<'w, 's, (&'static TreeItem, Has<Expanded>, Has<InteractionDisabled>)>;
 type ContainerQuery<'w, 's> = Query<'w, 's, (), With<TreeItemChildren>>;
+type AnyTreeQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static TreeView>,
+        Option<&'static FlatTreeView>,
+        &'static SelectedTreeItem,
+        Has<InteractionDisabled>,
+    ),
+    Or<(With<TreeView>, With<FlatTreeView>)>,
+>;
+
+fn tree_meta<'a>(
+    nested: Option<&'a TreeView>,
+    flat: Option<&'a FlatTreeView>,
+) -> Option<(TreeSelectionMode, &'a [Entity], bool)> {
+    if let Some(flat) = flat {
+        Some((flat.selection, &flat.visible_rows, true))
+    } else {
+        nested.map(|nested| (nested.selection, nested.visible_rows.as_slice(), false))
+    }
+}
+
+fn flat_visible_rows(
+    container: Entity,
+    children: &Query<&Children>,
+    rows: &RowQuery,
+    containers: &ContainerQuery,
+    out: &mut Vec<Entity>,
+) {
+    let Ok(container_children) = children.get(container) else {
+        return;
+    };
+    for child in container_children.iter().copied() {
+        let Ok((.., disabled)) = rows.get(child) else {
+            if containers.contains(child) {
+                flat_visible_rows(child, children, rows, containers, out);
+            }
+            continue;
+        };
+        if !disabled {
+            out.push(child);
+        }
+    }
+}
 
 fn visible_rows(
     container: Entity,
@@ -270,18 +331,18 @@ fn parent_row(
 fn owning_tree(
     row: Entity,
     parents: &Query<&ChildOf>,
-    trees: &Query<(&TreeView, &SelectedTreeItem, Has<InteractionDisabled>)>,
+    trees: &AnyTreeQuery,
 ) -> Option<Entity> {
     parents
         .iter_ancestors(row)
         .find(|ancestor| trees.contains(*ancestor))
 }
 
-/// Returns the set of [`TreeView`] entities where at least one child has changed.
-fn owning_trees(
+/// Returns the set of [`TreeView`] or [`FlatTreeView`] entities where at least one child has changed.
+fn owning_trees<F: bevy_ecs::query::QueryFilter>(
     changed_entities: impl Iterator<Item = Entity>,
     parents: &Query<&ChildOf>,
-    trees: &Query<Entity, With<TreeView>>,
+    trees: &Query<Entity, F>,
 ) -> EntityHashSet {
     changed_entities
         .filter_map(|entity| {
@@ -297,13 +358,13 @@ fn owning_trees(
 }
 
 fn request_selection(
-    view: &TreeView,
+    selection_mode: TreeSelectionMode,
     selection: &SelectedTreeItem,
     tree: Entity,
     item: Entity,
     commands: &mut Commands,
 ) {
-    if view.selection == TreeSelectionMode::Single && selection.0 != Some(item) {
+    if selection_mode == TreeSelectionMode::Single && selection.0 != Some(item) {
         commands.trigger(crate::ValueChange::<Option<Entity>> {
             source: tree,
             value: Some(item),
@@ -314,7 +375,7 @@ fn request_selection(
 
 fn tree_view_on_click(
     mut click: On<PointerClick>,
-    trees: Query<(&TreeView, &SelectedTreeItem, Has<InteractionDisabled>)>,
+    trees: AnyTreeQuery,
     rows: RowQuery,
     toggles: Query<(), With<TreeItemToggle>>,
     parents: Query<&ChildOf>,
@@ -323,7 +384,10 @@ fn tree_view_on_click(
     if click.button != PointerButton::Primary {
         return;
     }
-    let Ok((view, selection, tree_disabled)) = trees.get(click.entity) else {
+    let Ok((nested, flat, selection, tree_disabled)) = trees.get(click.entity) else {
+        return;
+    };
+    let Some((selection_mode, _, _)) = tree_meta(nested, flat) else {
         return;
     };
 
@@ -362,7 +426,7 @@ fn tree_view_on_click(
         }
         return;
     }
-    request_selection(view, selection, click.entity, row, &mut commands);
+    request_selection(selection_mode, selection, click.entity, row, &mut commands);
     commands.trigger(TreeItemActivate {
         tree: click.entity,
         item: row,
@@ -371,7 +435,7 @@ fn tree_view_on_click(
 
 fn tree_item_on_key_input(
     mut input: On<FocusedInput<KeyboardInput>>,
-    trees: Query<(&TreeView, &SelectedTreeItem, Has<InteractionDisabled>)>,
+    trees: AnyTreeQuery,
     rows: RowQuery,
     containers: ContainerQuery,
     children: Query<&Children>,
@@ -387,7 +451,10 @@ fn tree_item_on_key_input(
     let Some(tree) = owning_tree(row, &parents, &trees) else {
         return;
     };
-    let Ok((view, selection, tree_disabled)) = trees.get(tree) else {
+    let Ok((nested, flat, selection, tree_disabled)) = trees.get(tree) else {
+        return;
+    };
+    let Some((selection_mode, visible, is_flat)) = tree_meta(nested, flat) else {
         return;
     };
     if tree_disabled || row_disabled {
@@ -422,7 +489,7 @@ fn tree_item_on_key_input(
 
     match navigation {
         Navigation::Activate => {
-            request_selection(view, selection, tree, row, &mut commands);
+            request_selection(selection_mode, selection, tree, row, &mut commands);
             commands.trigger(TreeItemActivate { tree, item: row });
             return;
         }
@@ -445,23 +512,31 @@ fn tree_item_on_key_input(
         _ => {}
     }
 
+    let current = visible.iter().position(|v| *v == row);
     let next = match navigation {
+        Navigation::In if is_flat => current
+            .and_then(|index| visible.get(index + 1).copied())
+            .filter(|next| {
+                rows.get(*next)
+                    .is_ok_and(|(next_item, ..)| next_item.level > item.level)
+            }),
         Navigation::In => first_child_row(row, &children, &rows, &containers),
+        Navigation::Out if is_flat => current.and_then(|index| {
+            visible[..index].iter().rev().copied().find(|candidate| {
+                rows.get(*candidate)
+                    .is_ok_and(|(cand_item, ..)| cand_item.level < item.level)
+            })
+        }),
         Navigation::Out => parent_row(row, &parents, &rows, &containers),
-        _ => {
-            let current = view.visible_rows.iter().position(|visible| *visible == row);
-            match navigation {
-                Navigation::Previous => current
-                    .filter(|index| *index > 0)
-                    .map(|index| view.visible_rows[index - 1]),
-                Navigation::Next => current
-                    .filter(|index| *index + 1 < view.visible_rows.len())
-                    .map(|index| view.visible_rows[index + 1]),
-                Navigation::First => view.visible_rows.first().copied(),
-                Navigation::Last => view.visible_rows.last().copied(),
-                _ => None,
-            }
-        }
+        Navigation::Previous => current
+            .filter(|index| *index > 0)
+            .map(|index| visible[index - 1]),
+        Navigation::Next => current
+            .filter(|index| *index + 1 < visible.len())
+            .map(|index| visible[index + 1]),
+        Navigation::First => visible.first().copied(),
+        Navigation::Last => visible.last().copied(),
+        Navigation::Activate => None,
     };
 
     let Some(next) = next else {
@@ -471,7 +546,7 @@ fn tree_item_on_key_input(
         focus.set(next, FocusCause::Navigated);
     }
     focus_visible.0 = true;
-    request_selection(view, selection, tree, next, &mut commands);
+    request_selection(selection_mode, selection, tree, next, &mut commands);
 }
 
 /// Derives [`TreeItem::level`] from the nesting of rows and [`TreeItemChildren`] containers.
@@ -543,12 +618,12 @@ fn collect_levels(
 }
 
 fn update_visible_rows(
-    trees: Query<Entity, With<TreeView>>,
+    trees: Query<Entity, Or<(With<TreeView>, With<FlatTreeView>)>>,
     children: Query<&Children>,
     rows: RowQuery,
     containers: ContainerQuery,
     parents: Query<&ChildOf>,
-    mut views: Query<&mut TreeView>,
+    mut views: Query<(Option<&mut TreeView>, Option<&mut FlatTreeView>)>,
     changed: Query<
         Entity,
         (
@@ -558,7 +633,12 @@ fn update_visible_rows(
                 Added<Expanded>,
                 Added<InteractionDisabled>,
             )>,
-            Or<(With<TreeView>, With<TreeItem>, With<TreeItemChildren>)>,
+            Or<(
+                With<TreeView>,
+                With<FlatTreeView>,
+                With<TreeItem>,
+                With<TreeItemChildren>,
+            )>,
         ),
     >,
     mut removed_expanded: RemovedComponents<Expanded>,
@@ -574,16 +654,28 @@ fn update_visible_rows(
     );
 
     for tree in changed_trees {
+        let Ok((nested, flat)) = views.get_mut(tree) else {
+            continue;
+        };
         let mut visible_rows_buffer = Vec::new();
-        visible_rows(
-            tree,
-            &children,
-            &rows,
-            &containers,
-            &mut visible_rows_buffer,
-        );
-        if let Ok(mut view) = views.get_mut(tree) {
-            view.visible_rows = visible_rows_buffer;
+        if let Some(mut flat) = flat {
+            flat_visible_rows(
+                tree,
+                &children,
+                &rows,
+                &containers,
+                &mut visible_rows_buffer,
+            );
+            flat.visible_rows = visible_rows_buffer;
+        } else if let Some(mut nested) = nested {
+            visible_rows(
+                tree,
+                &children,
+                &rows,
+                &containers,
+                &mut visible_rows_buffer,
+            );
+            nested.visible_rows = visible_rows_buffer;
         }
     }
 }
@@ -592,12 +684,16 @@ fn update_visible_rows(
 /// [`SelectedTreeItem`], row `expandable` and the current focus, in `PostUpdate`, only when
 /// relevant state changed.
 fn update_tree_view_derived_state(
-    trees: Query<(
-        Entity,
-        &TreeView,
-        &SelectedTreeItem,
-        Has<InteractionDisabled>,
-    )>,
+    trees: Query<
+        (
+            Entity,
+            Option<&TreeView>,
+            Option<&FlatTreeView>,
+            &SelectedTreeItem,
+            Has<InteractionDisabled>,
+        ),
+        Or<(With<TreeView>, With<FlatTreeView>)>,
+    >,
     children: Query<&Children>,
     rows: RowQuery,
     row_state: Query<(&TreeItem, Has<Selected>, Has<Expandable>, &TabIndex)>,
@@ -605,7 +701,7 @@ fn update_tree_view_derived_state(
     changed_trees: Query<
         (),
         (
-            With<TreeView>,
+            Or<(With<TreeView>, With<FlatTreeView>)>,
             Or<(Changed<SelectedTreeItem>, Changed<Children>)>,
         ),
     >,
@@ -641,7 +737,10 @@ fn update_tree_view_derived_state(
         return;
     }
 
-    for (tree, view, selection, tree_disabled) in trees.iter() {
+    for (tree, nested, flat, selection, tree_disabled) in trees.iter() {
+        let Some((_, visible, _)) = tree_meta(nested, flat) else {
+            continue;
+        };
         let tree_rows = children
             .iter_descendants(tree)
             .filter(|descendant| rows.contains(*descendant))
@@ -649,7 +748,7 @@ fn update_tree_view_derived_state(
         let enabled = |entity: &Entity| {
             tree_rows.contains(entity) && rows.get(*entity).is_ok_and(|(.., disabled)| !disabled)
         };
-        let visible_set = view.visible_rows.iter().copied().collect::<EntityHashSet>();
+        let visible_set = visible.iter().copied().collect::<EntityHashSet>();
 
         let current_focus = focus.as_deref().and_then(InputFocus::get);
         let selected = selection.0.filter(enabled);
@@ -657,7 +756,7 @@ fn update_tree_view_derived_state(
             current_focus.filter(|entity| enabled(entity) && visible_set.contains(entity));
         let roving = focused
             .or_else(|| selected.filter(|entity| visible_set.contains(entity)))
-            .or_else(|| view.visible_rows.first().copied());
+            .or_else(|| visible.first().copied());
 
         if let Some(focused_entity) = current_focus
             && !tree_disabled
@@ -1515,5 +1614,96 @@ mod tests {
         press_key(&mut app, KeyCode::ArrowDown, window);
 
         assert_eq!(app.world().resource::<InputFocus>().get(), Some(child_b));
+    }
+
+    #[test]
+    fn flat_tree_preserves_levels_and_navigates_by_level() {
+        let (mut app, window) = tree_app();
+        let tree = app
+            .world_mut()
+            .spawn((FlatTreeView::default(), ChildOf(window)))
+            .observe(tree_view_self_update)
+            .id();
+        let scroll = app.world_mut().spawn((TreeItemChildren, ChildOf(tree))).id();
+
+        let root_a = app
+            .world_mut()
+            .spawn((
+                TreeItem {
+                    expandable: true,
+                    level: 0,
+                },
+                Expanded,
+                ChildOf(scroll),
+            ))
+            .id();
+        let child_1 = app
+            .world_mut()
+            .spawn((
+                TreeItem {
+                    expandable: true,
+                    level: 1,
+                },
+                Expanded,
+                ChildOf(scroll),
+            ))
+            .id();
+        let grand_1 = app
+            .world_mut()
+            .spawn((
+                TreeItem {
+                    expandable: false,
+                    level: 2,
+                },
+                ChildOf(scroll),
+            ))
+            .id();
+        let root_b = app
+            .world_mut()
+            .spawn((
+                TreeItem {
+                    expandable: false,
+                    level: 0,
+                },
+                ChildOf(scroll),
+            ))
+            .id();
+        app.update();
+
+        // Explicit levels are preserved (not overwritten to 0)
+        assert_eq!(app.world().get::<TreeItem>(root_a).unwrap().level, 0);
+        assert_eq!(app.world().get::<TreeItem>(child_1).unwrap().level, 1);
+        assert_eq!(app.world().get::<TreeItem>(grand_1).unwrap().level, 2);
+        assert_eq!(
+            app.world().get::<FlatTreeView>(tree).unwrap().visible_rows,
+            vec![root_a, child_1, grand_1, root_b]
+        );
+
+        // ArrowRight from expanded parent moves into its first child (higher level)
+        focus(&mut app, root_a);
+        press_key(&mut app, KeyCode::ArrowRight, window);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(child_1));
+
+        press_key(&mut app, KeyCode::ArrowRight, window);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(grand_1));
+
+        // ArrowLeft from leaf moves to nearest preceding ancestor (lower level)
+        press_key(&mut app, KeyCode::ArrowLeft, window);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(child_1));
+
+        // ArrowLeft on expanded parent requests collapse instead of moving up
+        press_key(&mut app, KeyCode::ArrowLeft, window);
+        assert_eq!(
+            app.world().resource::<ExpandRequests>().0.last(),
+            Some(&(tree, child_1, false))
+        );
+
+        // Click selects row via tree_view_self_update
+        click(&mut app, root_b, window);
+        assert_eq!(
+            app.world().get::<SelectedTreeItem>(tree).unwrap().0,
+            Some(root_b)
+        );
+        assert!(app.world().entity(root_b).contains::<Selected>());
     }
 }
