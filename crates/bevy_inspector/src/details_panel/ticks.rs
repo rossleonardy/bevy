@@ -15,8 +15,8 @@
 use alloc::{format, string::String, vec::Vec};
 
 use bevy_ecs::{
-    change_detection::ComponentTicks, component::ComponentId, entity::Entity, hierarchy::Children,
-    world::World,
+    change_detection::ComponentTicks, component::{Component, ComponentId}, entity::Entity,
+    hierarchy::Children, world::World,
 };
 use bevy_feathers::{
     constants::{fonts, size},
@@ -28,14 +28,16 @@ use bevy_feathers::{
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_scene::{bsn, Scene};
 use bevy_text::{FontSourceTemplate, FontWeight, LineBreak, TextLayout};
-use bevy_ui::{px, widget::Text, Node, UiRect};
+use bevy_ui::{px, Node, UiRect};
 
 use super::{
-    edit::same_value,
-    rows::{descendant_with, set_text, spawn_child_scene},
+    rows::{descendant_with, spawn_child_scene},
     tick_log::tick_age,
-    ComponentDetails, ComponentKey, DetailsIndex,
+    ComponentDetails, ComponentKey, DetailsSyncState,
 };
+
+#[derive(Component, Debug, Default, Clone, Copy)]
+pub(super) struct InspectorDetailsTicks;
 
 pub(super) const WRITE_BAR_WIDTH: f32 = 2.0;
 pub(super) const UNWRITTEN_BAR: ThemeToken = tokens::TAB_STRIPE;
@@ -43,7 +45,7 @@ const WRITTEN_BAR: ThemeToken = tokens::TAB_STRIPE_SELECTED;
 
 /// The text of the ticks row, with the ages of `ticks` in `world` on one line and the ticks on
 /// the next.
-fn ticks_text(world: &World, ticks: ComponentTicks) -> String {
+pub(super) fn ticks_text(world: &World, ticks: ComponentTicks) -> String {
     let line = format!(
         "added tick {}, changed tick {}",
         ticks.added.get(),
@@ -69,39 +71,46 @@ pub(super) fn record_inspector_write(
     else {
         return;
     };
-    if let Some(mut index) = world.get_resource_mut::<DetailsIndex>() {
-        index.inspector_writes.insert((entity, key), ticks.changed);
+    if let Some(mut state) = world.get_resource_mut::<DetailsSyncState>() {
+        state.inspector_writes.insert((entity, key), ticks.changed);
     }
 }
 
-/// The components of `entity` the app wrote since the last refresh, leaving out writes made
-/// through the panel.
-pub(super) fn written_by_app(
-    world: &mut World,
-    entity: Entity,
-    components: &[ComponentDetails],
-) -> HashSet<ComponentKey> {
-    let mut index = world.resource_mut::<DetailsIndex>();
+/// Computes which components on `entity` the app wrote since the last refresh, leaving out writes
+/// made through the panel, and updates [`DetailsSyncState`].
+pub(super) fn update_written_by_app(world: &mut World, entity: Entity) {
+    let mut ticks_snapshot = Vec::new();
+    if let Ok(entity_ref) = world.get_entity(entity) {
+        let component_ids: Vec<ComponentId> = entity_ref.archetype().iter_components().collect();
+        for id in component_ids {
+            if let Some(ticks) = entity_ref.get_change_ticks_by_id(id) {
+                ticks_snapshot.push((id, ticks));
+            }
+        }
+    }
+    let keyed_ticks: Vec<(ComponentKey, ComponentTicks)> = ticks_snapshot
+        .into_iter()
+        .map(|(id, ticks)| (ComponentKey::of(world, id), ticks))
+        .collect();
+
+    let mut state = world.resource_mut::<DetailsSyncState>();
     let mut changed = HashMap::default();
     let mut written = HashSet::default();
-    for component in components {
-        let Some(ticks) = component.ticks else {
-            continue;
-        };
-        let moved = index
+    for (key, ticks) in keyed_ticks {
+        let moved = state
             .changed
-            .get(&component.key)
+            .get(&key)
             .is_some_and(|last| *last != ticks.changed);
         let by_inspector =
-            index.inspector_writes.get(&(entity, component.key.clone())) == Some(&ticks.changed);
+            state.inspector_writes.get(&(entity, key.clone())) == Some(&ticks.changed);
         if moved && !by_inspector {
-            written.insert(component.key.clone());
+            written.insert(key.clone());
         }
-        changed.insert(component.key.clone(), ticks.changed);
+        changed.insert(key, ticks.changed);
     }
-    index.changed = changed;
-    index.inspector_writes.clear();
-    written
+    state.changed = changed;
+    state.inspector_writes.clear();
+    state.written = written;
 }
 
 /// Spawns the ticks row below the header of `group`, returning its text entity.
@@ -113,69 +122,11 @@ pub(super) fn spawn_ticks_row(
     let ticks = component.ticks?;
     let row = spawn_child_scene(world, group, ticks_row(ticks_text(world, ticks)))?;
     world.entity_mut(group).insert_child(1, row);
-    descendant_with::<Text>(world, row)
-}
-
-/// The paths of the fields of `component` whose value differs from the one last shown.
-pub(super) fn changed_paths(world: &World, component: &ComponentDetails) -> Vec<String> {
-    let index = world.resource::<DetailsIndex>();
-    component
-        .fields
-        .iter()
-        .filter(|entry| {
-            index
-                .fields
-                .get(&(component.key.clone(), entry.path.clone()))
-                .is_some_and(|widget| !same_value(&widget.value, &entry.value))
-        })
-        .map(|entry| entry.path.clone())
-        .collect()
-}
-
-/// The rows showing the fields of `component` at `paths`.
-pub(super) fn rows_of(world: &World, component: &ComponentKey, paths: &[String]) -> Vec<Entity> {
-    let index = world.resource::<DetailsIndex>();
-    paths
-        .iter()
-        .filter_map(|path| index.fields.get(&(component.clone(), path.clone()))?.row)
-        .collect()
-}
-
-/// Refreshes the ticks row of `component` and moves the write marks to its header and the
-/// `changed` rows if `written`.
-pub(super) fn show_ticks(
-    world: &mut World,
-    component: &ComponentDetails,
-    written: bool,
-    changed: &[Entity],
-) {
-    let marked: HashSet<Entity> = match written {
-        true => changed.iter().copied().collect(),
-        false => HashSet::default(),
-    };
-    let mut index = world.resource_mut::<DetailsIndex>();
-    let Some(group) = index.groups.get_mut(&component.key) else {
-        return;
-    };
-    let (header, row) = (group.header, group.ticks);
-    let previous = core::mem::replace(&mut group.marked, marked.clone());
-    if let (Some(ticks), Some(row)) = (component.ticks, row) {
-        let text = ticks_text(world, ticks);
-        set_text(world, row, text);
-    }
-    if let Some(header) = header {
-        show_bar(world, header, written);
-    }
-    for &row in previous.difference(&marked) {
-        show_bar(world, row, false);
-    }
-    for &row in marked.difference(&previous) {
-        show_bar(world, row, true);
-    }
+    descendant_with::<InspectorDetailsTicks>(world, row)
 }
 
 /// Colors the write bar of `entity` as written or not.
-fn show_bar(world: &mut World, entity: Entity, written: bool) {
+pub(super) fn show_bar(world: &mut World, entity: Entity, written: bool) {
     let token = match written {
         true => WRITTEN_BAR,
         false => UNWRITTEN_BAR,
@@ -200,19 +151,21 @@ fn bar_shown(world: &World, entity: Option<Entity>) -> bool {
 /// Whether the header of `component` is marked as written.
 #[cfg(test)]
 pub(super) fn header_marked(world: &World, component: &str) -> bool {
-    let group = world.resource::<DetailsIndex>().groups.get(component);
-    bar_shown(world, group.and_then(|group| group.header))
+    let group = super::find_details_group(world, component);
+    let header = group.and_then(|g| descendant_with::<super::sync::InspectorDetailsHeader>(world, g));
+    bar_shown(world, header)
 }
 
 /// The sorted paths of the rows of `component` marked as written.
 #[cfg(test)]
 pub(super) fn marked_paths(world: &World, component: &str) -> Vec<String> {
     let mut paths: Vec<String> = world
-        .resource::<DetailsIndex>()
-        .fields
-        .iter()
-        .filter(|((key, _), widget)| &*key.0 == component && bar_shown(world, widget.row))
-        .map(|((_, path), _)| path.clone())
+        .iter_entities()
+        .filter_map(|entity_ref| {
+            let widget = entity_ref.get::<super::InspectorFieldWidget>()?;
+            (&*widget.component.0 == component && bar_shown(world, widget.row))
+                .then(|| widget.path.clone())
+        })
         .collect();
     paths.sort();
     paths
@@ -221,7 +174,7 @@ pub(super) fn marked_paths(world: &World, component: &str) -> Vec<String> {
 /// The text color of the name in the header of `component`.
 #[cfg(test)]
 pub(super) fn name_color(world: &World, component: &str) -> Option<ThemeToken> {
-    let group = world.resource::<DetailsIndex>().group(component)?;
+    let group = super::find_details_group(world, component)?;
     let name = descendant_with::<super::sync::InspectorDetailsName>(world, group)?;
     Some(world.get::<ThemeTextColor>(name)?.0.clone())
 }
@@ -239,6 +192,7 @@ fn ticks_row(text: String) -> impl Scene {
         }
         Children [
             @caption(text)
+            InspectorDetailsTicks
             TextLayout {
                 linebreak: LineBreak::NoWrap,
             }

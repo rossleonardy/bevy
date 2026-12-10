@@ -34,7 +34,7 @@ use bevy_ecs::{
         common_conditions::{any_component_removed, any_match_filter, resource_changed},
         IntoScheduleConfigs, SystemCondition,
     },
-    system::{In, InRef, IntoSystem, Query, Res, ResMut},
+    system::{Commands, In, InRef, IntoSystem, Query, Res, ResMut},
     template::template,
     world::World,
 };
@@ -42,8 +42,8 @@ use bevy_feathers::{
     constants::{fonts, size},
     containers::subpane_body,
     controls::{
-        FeathersCheckbox, FeathersTextInput, FeathersTextInputContainer, FeathersTreeItem,
-        FeathersTreeView,
+        FeathersCheckbox, FeathersFlatTreeItem, FeathersFlatTreeView, FeathersTextInput,
+        FeathersTextInputContainer,
     },
     display::{caption, icon},
     theme::{SurfaceLevel, ThemeContext, ThemeTextColor, ThemedText},
@@ -51,7 +51,7 @@ use bevy_feathers::{
 };
 use bevy_fuzzy::FuzzyPattern;
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
-use bevy_scene::{bsn, bsn_list, on, Scene};
+use bevy_scene::{bsn, bsn_list, on, CommandsSceneExt, Scene};
 use bevy_text::{
     EditableText, FontSize, FontSourceTemplate, FontWeight, LineBreak, Placeholder, TextEditChange,
     TextFont, TextLayout,
@@ -59,8 +59,8 @@ use bevy_text::{
 use bevy_time::{Real, Time};
 use bevy_ui::{
     diff::{
-        apply_diff, filter_with_component, run_diff, sort, tap, window, DiffData, DiffFilter,
-        DiffItem, DiffRange, DiffSlot,
+        apply_diff_with, filter_with_component, run_diff, sort, tap, window, DiffData, DiffFilter,
+        DiffHandler, DiffItem, DiffRange, DiffSlot,
     },
     percent, px,
     widget::Text,
@@ -255,8 +255,7 @@ impl Plugin for InspectorObserversPlugin {
                                 },
                             ))
                             .pipe(run_diff)
-                            .pipe(apply_diff::<ObserverListSlot, _, _, _>(observer_row)),
-                        sync_observer_row_labels,
+                            .pipe(apply_diff_with::<ObserverListSlot, _, _>(ObserverRowHandler)),
                         sync_observer_list_count,
                     )
                         .chain()
@@ -351,7 +350,7 @@ pub fn observer_list_body() -> impl Scene {
             }
             --
             InspectorObserverList
-            @FeathersTreeView {
+            @FeathersFlatTreeView {
                 @rows: bsn_list! {
                     ObserverListSlot
                 },
@@ -631,23 +630,55 @@ fn row_content(record: &ObserverRecord, pattern: &FuzzyPattern) -> Option<Observ
     })
 }
 
-fn sync_observer_row_labels(world: &mut World) {
-    let updates: Vec<(Entity, InspectorRowLabel, InspectorRowLabel)> = world
-        .query_filtered::<(Entity, &InspectorObserverRow), Changed<InspectorObserverRow>>()
-        .iter(world)
-        .map(|(row, data)| (row, data.system.clone(), data.detail.clone()))
-        .collect();
-    for (row, system, detail) in updates {
-        for (label, text) in [
-            (find_with::<ObserverRowSystem>(world, row, None), system),
-            (find_with::<ObserverRowDetail>(world, row, None), detail),
-        ] {
-            if let Some(label) = label
-                && world.get::<InspectorRowLabel>(label) != Some(&text)
-            {
-                write_label(world, label, text);
-            }
+struct ObserverRowHandler;
+
+impl DiffHandler<ObserverRowData> for ObserverRowHandler {
+    fn insert(&mut self, item: &ObserverRowData, _world: &World, commands: &mut Commands) -> Entity {
+        let row = commands.spawn_scene(observer_row(item)).id();
+        if !item.system.matched.is_empty() || !item.detail.matched.is_empty() {
+            let system = item.system.clone();
+            let detail = item.detail.clone();
+            commands.queue(move |world: &mut World| {
+                if !system.matched.is_empty()
+                    && let Some(label) = find_with::<ObserverRowSystem>(world, row, None)
+                {
+                    write_label(world, label, system);
+                }
+                if !detail.matched.is_empty()
+                    && let Some(label) = find_with::<ObserverRowDetail>(world, row, None)
+                {
+                    write_label(world, label, detail);
+                }
+            });
         }
+        row
+    }
+
+    fn update(
+        &mut self,
+        row: Entity,
+        old: &ObserverRowData,
+        new: &ObserverRowData,
+        world: &World,
+        commands: &mut Commands,
+    ) -> Option<Entity> {
+        if old.system != new.system
+            && let Some(label) = find_with::<ObserverRowSystem>(world, row, None)
+        {
+            let system = new.system.clone();
+            commands.queue(move |world: &mut World| {
+                write_label(world, label, system);
+            });
+        }
+        if old.detail != new.detail
+            && let Some(label) = find_with::<ObserverRowDetail>(world, row, None)
+        {
+            let detail = new.detail.clone();
+            commands.queue(move |world: &mut World| {
+                write_label(world, label, detail);
+            });
+        }
+        None
     }
 }
 
@@ -669,7 +700,7 @@ fn observer_row(item: &ObserverRowData) -> impl Scene + use<> {
     let system = item.system.text.clone();
     let detail = item.detail.text.clone();
     bsn! {
-        @FeathersTreeItem {
+        @FeathersFlatTreeItem {
             @label: bsn_list! {
                 Node {
                     flex_direction: FlexDirection::Column,

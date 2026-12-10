@@ -534,7 +534,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        entity_tree::{entity_tree_panel, InspectorTreeView, TreeRowIndex},
+        entity_tree::{entity_tree_panel, find_entity_row, InspectorTreeView},
         InspectorPlugin,
     };
 
@@ -616,9 +616,7 @@ mod tests {
     }
 
     fn row(app: &App, entity: Entity) -> Option<Entity> {
-        app.world()
-            .resource::<TreeRowIndex>()
-            .row(entity, InspectorSource::Local)
+        find_entity_row(app.world(), entity, InspectorSource::Local)
     }
 
     fn tree(app: &mut App) -> Entity {

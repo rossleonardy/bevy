@@ -511,12 +511,17 @@ fn keeps_immutable_components_read_only() {
     let entity = inspect(&mut app, Frozen::default());
     let component = Frozen::type_path();
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(!index.is_empty());
-    assert!(index
+    assert!(details_widget_count(app.world()) > 0);
+    let card_group = find_details_group(app.world(), component).unwrap();
+    let card_data = app.world().get::<DiffData<DetailsItem>>(card_group).unwrap();
+    let DetailsItemKind::Component(card) = &card_data.kind else {
+        panic!("expected component card");
+    };
+    assert!(card
+        .details
         .fields
-        .values()
-        .all(|widget| matches!(widget.value, FieldValue::Label(_))));
+        .iter()
+        .all(|entry| matches!(entry.value, FieldValue::Label(_))));
     let mut fields = app.world_mut().query::<&InspectorField>();
     assert!(fields
         .iter(app.world())
@@ -593,7 +598,7 @@ fn only_successful_edits_mark_the_component_changed() {
 }
 
 #[test]
-fn only_rejected_edits_force_a_sync() {
+fn edits_mark_sync_dirty_and_only_rejected_edits_bump_revert_revision() {
     let (mut app, entity) = kinds_app();
     let elapsed = |app: &mut App| {
         let mut sync = app.world_mut().resource_mut::<DetailsPanelSync>();
@@ -601,18 +606,29 @@ fn only_rejected_edits_force_a_sync() {
         sync.timer.reset();
         elapsed
     };
+    let reverts = |app: &App| {
+        app.world()
+            .resource::<DetailsSyncState>()
+            .revert_revisions
+            .get(Kinds::type_path())
+            .copied()
+            .unwrap_or(0)
+    };
     elapsed(&mut app);
 
     let byte = |value| FieldValue::Number(NumericValue::I32(value));
     edit_kinds(&mut app, entity, "byte", byte(12));
-    assert_eq!(elapsed(&mut app), Duration::ZERO);
+    assert_ne!(elapsed(&mut app), Duration::ZERO);
+    assert_eq!(reverts(&app), 0);
 
     let red = Color::hsla(0.0, 1.0, 0.5, 1.0);
     edit_kinds(&mut app, entity, "color", FieldValue::Color(red));
-    assert_eq!(elapsed(&mut app), Duration::ZERO);
+    assert_ne!(elapsed(&mut app), Duration::ZERO);
+    assert_eq!(reverts(&app), 0);
 
     edit_kinds(&mut app, entity, "byte", byte(300));
     assert_ne!(elapsed(&mut app), Duration::ZERO);
+    assert_eq!(reverts(&app), 1);
 }
 
 #[test]
@@ -722,10 +738,9 @@ fn edits_a_root_level_unit_enum_component() {
     app.update();
 
     assert_eq!(app.world().get::<Level>(entity), Some(&Level::High));
-    let index = app.world().resource::<DetailsIndex>();
     assert_eq!(
-        index.fields[&(component.into(), String::new())].value,
-        variant(&["Low", "High"], 1)
+        card_field_value(&app, component, ""),
+        Some(variant(&["Low", "High"], 1))
     );
 }
 
@@ -784,7 +799,7 @@ fn picking_a_color_edits_the_field() {
             app.world()
                 .get::<ColorInputValue>(picker)
                 .map(|input| input.0),
-            Some(value)
+            Some(color)
         );
     }
 

@@ -1590,10 +1590,7 @@ mod tests {
         assert!(!shows(&mut app, RESOURCES));
         app.update();
         let tree = single::<With<InspectorTreeView>>(&mut app);
-        let row = app
-            .world()
-            .resource::<crate::entity_tree::TreeRowIndex>()
-            .row(subject, InspectorSource::Local);
+        let row = crate::entity_tree::find_entity_row(app.world(), subject, InspectorSource::Local);
         assert!(row.is_some());
         assert_eq!(app.world().get::<SelectedTreeItem>(tree).unwrap().0, row);
     }

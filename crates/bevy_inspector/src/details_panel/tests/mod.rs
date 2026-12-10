@@ -299,8 +299,21 @@ fn kinds(entries: &[FieldEntry]) -> Vec<(String, FieldKind)> {
 
 fn fields_container(app: &App, component: &str) -> Entity {
     let world = app.world();
-    let group = world.resource::<DetailsIndex>().group(component).unwrap();
+    let group = find_details_group(world, component).unwrap();
     descendant_with::<InspectorDetailsFields>(world, group).unwrap()
+}
+
+fn card_field_value(app: &App, component: &str, path: &str) -> Option<FieldValue> {
+    let group = find_details_group(app.world(), component)?;
+    let data = app.world().get::<DiffData<DetailsItem>>(group)?;
+    let DetailsItemKind::Component(card) = &data.kind else {
+        return None;
+    };
+    card.details
+        .fields
+        .iter()
+        .find(|entry| entry.path == path)
+        .map(|entry| entry.value.clone())
 }
 
 #[derive(Reflect, Debug, Clone, PartialEq)]
@@ -387,22 +400,18 @@ fn refresh(app: &mut App) {
 fn tracked_paths(app: &App) -> Vec<String> {
     let mut paths: Vec<String> = app
         .world()
-        .resource::<DetailsIndex>()
-        .fields
-        .keys()
-        .map(|(_, path)| path.clone())
+        .iter_entities()
+        .filter_map(|entity_ref| Some(entity_ref.get::<InspectorFieldWidget>()?.path.clone()))
         .collect();
     paths.sort();
     paths
 }
 
 fn widget_at(app: &App, path: &str) -> Option<Entity> {
-    app.world()
-        .resource::<DetailsIndex>()
-        .fields
-        .iter()
-        .find(|((_, key), _)| key == path)
-        .map(|(_, widget)| widget.entity)
+    app.world().iter_entities().find_map(|entity_ref| {
+        let widget = entity_ref.get::<InspectorFieldWidget>()?;
+        (widget.path == path).then_some(entity_ref.id())
+    })
 }
 
 /// The label text of every tracked row, the first text in the row.
@@ -420,11 +429,10 @@ fn row_labels(app: &App) -> Vec<String> {
 fn row_entities(app: &App) -> Vec<Entity> {
     let world = app.world();
     world
-        .resource::<DetailsIndex>()
-        .fields
-        .values()
-        .filter_map(|widget| {
-            let mut row = widget.entity;
+        .iter_entities()
+        .filter_map(|entity_ref| {
+            entity_ref.get::<InspectorFieldWidget>()?;
+            let mut row = entity_ref.id();
             loop {
                 let parent = world.get::<ChildOf>(row)?.parent();
                 let container = world.entity(parent);
@@ -473,16 +481,22 @@ fn body_children(app: &mut App) -> Vec<Entity> {
     let body = find_body(app.world_mut()).unwrap();
     app.world()
         .get::<Children>(body)
-        .map(|children| children.to_vec())
+        .map(|children| {
+            children
+                .iter()
+                .copied()
+                .filter(|child| app.world().get::<DiffSlot>(*child).is_none())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 /// The children of the panel body other than the entity section.
 fn component_groups(app: &mut App) -> Vec<Entity> {
-    let section = app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(crate::details_panel::entity_section::SECTION_KEY);
+    let section = find_details_group(
+        app.world(),
+        crate::details_panel::entity_section::SECTION_KEY,
+    );
     body_children(app)
         .into_iter()
         .filter(|child| Some(*child) != section)
@@ -552,8 +566,11 @@ fn settle(app: &mut App) {
 #[derive(Resource, Default)]
 struct GroupsAtStack(bool);
 
-fn record_groups(index: bevy_ecs::system::Res<DetailsIndex>, mut seen: ResMut<GroupsAtStack>) {
-    seen.0 = index.group(Subject::type_path()).is_some();
+fn record_groups(cards: Query<&DiffData<DetailsItem>>, mut seen: ResMut<GroupsAtStack>) {
+    seen.0 = cards.iter().any(|card| match &card.kind {
+        DetailsItemKind::Component(card) => &*card.details.key.0 == Subject::type_path(),
+        DetailsItemKind::Empty(_) => false,
+    });
 }
 
 fn select_subject(app: &mut App, subject: Subject) -> Entity {

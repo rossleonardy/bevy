@@ -74,15 +74,17 @@ use bevy_ui_widgets::{DockSystems, SelectedTreeItem};
 
 use crate::column_split::ColumnSplitPlugin;
 use crate::details_panel::{
-    apply_field_edit, record_tick_time, store_column_splits, sync_details_panel, DetailsCollapsed,
-    DetailsColumnSplits, DetailsIndex, DetailsPanelSync, InspectorDetailsBody, TickLog,
+    apply_field_edit, details_panel_sync_systems, record_tick_time, DetailsCollapsed,
+    DetailsColumnSplits, DetailsPanelSync, DetailsSyncState, InspectorDetailsBody, TickLog,
 };
+#[cfg(feature = "remote")]
+use crate::details_panel::DetailsPanelSyncSystems;
 #[cfg(feature = "remote")]
 use crate::entity_tree::EntityTreeSyncSystems;
 use crate::entity_tree::{
     entity_tree_sync_systems, sync_entity_tree_filter_input, update_tree_guides,
     EntityTreeExpanded, EntityTreeFilter, EntityTreeFilterState, EntityTreeSync,
-    InspectorEntityRow, InspectorHeaderRow, InspectorTreeView, TreeReveal, TreeRowIndex,
+    InspectorEntityRow, InspectorHeaderRow, InspectorTreeView, TreeReveal,
 };
 use crate::overlay::{InspectorOverlay, InspectorPanels};
 use crate::picking::pick_for_inspector;
@@ -401,11 +403,11 @@ pub fn details_panel_visible(
 
 fn show_selection_in_lists(
     selection: Res<InspectorSelection>,
-    index: Res<TreeRowIndex>,
     mut lists: Query<
         (Entity, &mut SelectedTreeItem, Has<InspectorResourceList>),
         Or<(With<InspectorTreeView>, With<InspectorResourceList>)>,
     >,
+    entity_rows: Query<(Entity, &InspectorEntityRow)>,
     resource_rows: Query<(Entity, &InspectorResourceRow)>,
     header_rows: Query<(), With<InspectorHeaderRow>>,
     parents: Query<&ChildOf>,
@@ -429,13 +431,18 @@ fn show_selection_in_lists(
         } else if selection.is_none() && selected.0.is_some_and(|row| header_rows.contains(row)) {
             continue;
         } else {
-            selection
-                .and_then(|selection| index.row(selection.entity, selection.source))
-                .filter(|row| {
-                    parents
-                        .iter_ancestors(*row)
-                        .any(|ancestor| ancestor == list)
-                })
+            selection.and_then(|selection| {
+                entity_rows
+                    .iter()
+                    .find(|(entity, row)| {
+                        row.inspected == selection.entity
+                            && row.source == selection.source
+                            && parents
+                                .iter_ancestors(*entity)
+                                .any(|ancestor| ancestor == list)
+                    })
+                    .map(|(row, ..)| row)
+            })
         };
         if selected.0 != row {
             selected.0 = row;
@@ -487,7 +494,6 @@ impl Plugin for InspectorPlugin {
             .init_resource::<InspectorPanels>()
             .init_resource::<InspectorSelection>()
             .init_resource::<InspectorMode>()
-            .init_resource::<TreeRowIndex>()
             .init_resource::<EntityTreeSync>()
             .init_resource::<EntityTreeExpanded>()
             .init_resource::<EntityTreeFilter>()
@@ -496,7 +502,7 @@ impl Plugin for InspectorPlugin {
             .init_resource::<ResourceListSync>()
             .init_resource::<ResourceListFilter>()
             .init_resource::<ResourceCatalog>()
-            .init_resource::<DetailsIndex>()
+            .init_resource::<DetailsSyncState>()
             .init_resource::<DetailsCollapsed>()
             .init_resource::<DetailsColumnSplits>()
             .init_resource::<DetailsPanelSync>()
@@ -528,12 +534,7 @@ impl Plugin for InspectorPlugin {
                             .or_eager(any_match_filter::<Added<InspectorResourceRow>>)
                             .or_eager(any_match_filter::<Added<InspectorEntityRow>>),
                     ),
-                    (
-                        details_panel_visible.pipe(sync_when_shown::<InspectorDetailsBody>),
-                        store_column_splits,
-                        sync_details_panel.run_if(details_panel_visible),
-                    )
-                        .chain(),
+                    details_panel_sync_systems(),
                 )
                     .chain()
                     .ambiguous_with_all()
@@ -574,7 +575,7 @@ impl Plugin for InspectorPlugin {
                 )
                     .chain()
                     .before(EntityTreeSyncSystems)
-                    .before(sync_details_panel),
+                    .before(DetailsPanelSyncSystems),
             )
             .add_systems(
                 PostUpdate,

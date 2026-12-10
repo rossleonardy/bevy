@@ -19,29 +19,31 @@ use bevy_ecs::{
     reflect::{AppTypeRegistry, ReflectComponent, ReflectResource},
     resource::Resource,
     schedule::{IntoScheduleConfigs, ScheduleConfigs},
-    system::{In, IntoSystem, Query, Res, ResMut, ScheduleSystem},
+    system::{Commands, In, IntoSystem, Query, Res, ResMut, ScheduleSystem},
     template::template,
     world::World,
 };
 use bevy_feathers::{
     constants::{fonts, size},
     containers::subpane_body,
-    controls::{FeathersTextInput, FeathersTextInputContainer, FeathersTreeItem, FeathersTreeView},
+    controls::{
+        FeathersFlatTreeItem, FeathersFlatTreeView, FeathersTextInput, FeathersTextInputContainer,
+    },
     display::icon,
     theme::{SurfaceLevel, ThemeContext, ThemeTextColor, ThemeToken},
     tokens,
 };
 use bevy_fuzzy::{FuzzyPattern, RankedMatch};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
-use bevy_scene::{bsn, bsn_list, on, Scene};
+use bevy_scene::{bsn, bsn_list, on, CommandsSceneExt, Scene};
 use bevy_text::{
     EditableText, FontSize, FontSourceTemplate, FontWeight, LineBreak, Placeholder, TextEdit,
     TextEditChange, TextFont, TextLayout,
 };
 use bevy_ui::{
     diff::{
-        apply_diff, count_into_component, run_diff, window, DiffCount, DiffData, DiffItem,
-        DiffRange, DiffSlot,
+        apply_diff_with, count_into_component, run_diff, window, DiffCount, DiffData, DiffHandler,
+        DiffItem, DiffRange, DiffSlot,
     },
     px,
     widget::Text,
@@ -197,7 +199,7 @@ pub fn resource_list_body() -> impl Scene {
             ]
             --
             InspectorResourceList
-            @FeathersTreeView {
+            @FeathersFlatTreeView {
                 @rows: bsn_list! {
                     ResourceListSlot
                     --
@@ -275,9 +277,8 @@ pub(crate) fn resource_list_sync_systems() -> ScheduleConfigs<ScheduleSystem> {
                 .pipe(window::<InspectorResourceList, _>())
                 .pipe(build_resource_rows)
                 .pipe(run_diff)
-                .pipe(apply_diff::<ResourceListSlot, _, _, _>(resource_row)),
+                .pipe(apply_diff_with::<ResourceListSlot, _, _>(ResourceRowHandler)),
             sync_overflow_footer,
-            sync_resource_row_labels,
         )
             .chain()
             .run_if(resource_list_visible)
@@ -432,26 +433,47 @@ fn sync_overflow_footer(
     }
 }
 
-fn sync_resource_row_labels(world: &mut World) {
-    let updates: Vec<(Entity, InspectorRowLabel, bool)> = world
-        .query_filtered::<(Entity, &InspectorResourceRow), Changed<InspectorResourceRow>>()
-        .iter(world)
-        .map(|(row, data)| (row, data.label.clone(), data.reflected))
-        .collect();
-    for (row, label, reflected) in updates {
+struct ResourceRowHandler;
+
+impl DiffHandler<ResourceRowData> for ResourceRowHandler {
+    fn insert(&mut self, item: &ResourceRowData, _world: &World, commands: &mut Commands) -> Entity {
+        let row = commands.spawn_scene(resource_row(item)).id();
+        if !item.label.matched.is_empty() {
+            let label = item.label.clone();
+            commands.queue(move |world: &mut World| {
+                if let Some(label_entity) = row_label_entity(world, row) {
+                    write_label(world, label_entity, label);
+                }
+            });
+        }
+        row
+    }
+
+    fn update(
+        &mut self,
+        row: Entity,
+        old: &ResourceRowData,
+        new: &ResourceRowData,
+        world: &World,
+        commands: &mut Commands,
+    ) -> Option<Entity> {
         let Some(label_entity) = row_label_entity(world, row) else {
-            continue;
+            return None;
         };
-        let color = row_text_color(reflected);
-        if world
-            .get::<ThemeTextColor>(label_entity)
-            .is_some_and(|current| current.0 != color)
+        if old.reflected != new.reflected {
+            commands
+                .entity(label_entity)
+                .insert(ThemeTextColor(row_text_color(new.reflected)));
+        }
+        if old.label != new.label
+            || (old.reflected != new.reflected && !new.label.matched.is_empty())
         {
-            world.entity_mut(label_entity).insert(ThemeTextColor(color));
+            let label = new.label.clone();
+            commands.queue(move |world: &mut World| {
+                write_label(world, label_entity, label);
+            });
         }
-        if world.get::<InspectorRowLabel>(label_entity) != Some(&label) {
-            write_label(world, label_entity, label);
-        }
+        None
     }
 }
 
@@ -467,7 +489,7 @@ fn resource_row(item: &ResourceRowData) -> impl Scene + use<> {
     let color = row_text_color(item.reflected);
     let text = item.label.text.clone();
     bsn! {
-        @FeathersTreeItem {
+        @FeathersFlatTreeItem {
             @label: bsn_list! {
                 @row_label(text)
                 ThemeTextColor({color.clone()})
@@ -511,7 +533,7 @@ fn overflow_row() -> impl Scene {
 mod tests {
     use super::*;
     use crate::{
-        details_panel::{DetailsIndex, InspectorDetailsBody, InspectorField},
+        details_panel::{find_details_group, InspectorDetailsBody, InspectorField},
         entity_tree::InspectorUi,
         InspectorPlugin,
     };
@@ -747,9 +769,8 @@ mod tests {
         });
         app.update();
 
-        let index = app.world().resource::<DetailsIndex>();
-        assert!(index.group(Alpha::type_path()).is_some());
-        assert!(index.group(IsResource::type_path()).is_none());
+        assert!(find_details_group(app.world(), Alpha::type_path()).is_some());
+        assert!(find_details_group(app.world(), IsResource::type_path()).is_none());
         let input = app
             .world_mut()
             .query::<(Entity, &InspectorField)>()

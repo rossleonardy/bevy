@@ -48,7 +48,7 @@ use bevy_log::warn;
 use bevy_picking::{events::PointerClick, pointer::PointerButton, Pickable};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
-use bevy_scene::{bsn, bsn_list, on, Scene, WorldSceneExt};
+use bevy_scene::{bsn, bsn_list, on, CommandsSceneExt, Scene, WorldSceneExt};
 use bevy_text::{
     EditableText, FontSource, FontWeight, LineBreak, Placeholder, TextEdit, TextEditChange,
     TextFont, TextLayout, TextSpan,
@@ -56,8 +56,8 @@ use bevy_text::{
 use bevy_time::{Real, Time};
 use bevy_ui::{
     diff::{
-        apply_diff, expand_collapse, flatten_tree, run_diff, DiffData, DiffExpanded, DiffItem,
-        DiffSlot, DiffTreeItem, FlatDiffTreeItem,
+        apply_diff_with, expand_collapse, flatten_tree, run_diff, DiffExpanded, DiffHandler,
+        DiffItem, DiffSlot, DiffTreeItem, FlatDiffTreeItem,
     },
     percent, px,
     widget::Text,
@@ -65,8 +65,8 @@ use bevy_ui::{
     Selected, UiRect, Val,
 };
 use bevy_ui_widgets::{
-    tree_view_expand_self_update, tree_view_self_update, SelectedTreeItem, TreeItem,
-    TreeItemChildren, TreeItemExpandChange, ValueChange,
+    tree_view_self_update, SelectedTreeItem, TreeItem, TreeItemChildren, TreeItemExpandChange,
+    ValueChange,
 };
 use bevy_utils::DebugName;
 
@@ -190,39 +190,12 @@ pub struct InspectorVisibilityToggle {
     pub hidden: bool,
 }
 
-/// Maps inspected entities to the tree rows displaying them, and back.
-#[derive(Resource, Debug, Default, Reflect)]
-#[reflect(Resource, Debug, Default)]
-pub struct TreeRowIndex {
-    source_to_row: HashMap<InspectorSource, Entity>,
-    row_to_source: HashMap<Entity, InspectorSource>,
-
-    inspectable_to_row: HashMap<InspectableEntity, Entity>,
-    row_to_inspectable: HashMap<Entity, InspectableEntity>,
-}
-
-impl TreeRowIndex {
-    /// The row displaying `source`, if one exists.
-    pub fn row(&self, inspected: Entity, source: InspectorSource) -> Option<Entity> {
-        self.inspectable_to_row
-            .get(&InspectableEntity::new(inspected, source))
-            .copied()
-    }
-
-    /// The inspected entity displayed by `row`, if one exists.
-    pub fn source(&self, row: Entity) -> Option<&InspectableEntity> {
-        self.row_to_inspectable.get(&row)
-    }
-
-    /// The number of rows currently tracked.
-    pub fn len(&self) -> usize {
-        self.row_to_inspectable.len()
-    }
-
-    /// Whether no rows are currently tracked.
-    pub fn is_empty(&self) -> bool {
-        self.row_to_inspectable.is_empty()
-    }
+/// Finds the tree row entity displaying `inspected` from `source`, if one is currently spawned.
+pub fn find_entity_row(world: &World, inspected: Entity, source: InspectorSource) -> Option<Entity> {
+    world.iter_entities().find_map(|entity_ref| {
+        let row = entity_ref.get::<InspectorEntityRow>()?;
+        (row.inspected == inspected && row.source == source).then_some(entity_ref.id())
+    })
 }
 
 /// Pacing of the entity tree synchronization pass.
@@ -252,12 +225,13 @@ impl DiffExpanded<EntityTreeRow> for EntityTreeExpanded {
 }
 
 /// The filter the entity tree last applied, and the rows that were expanded before it.
-#[derive(Resource, Debug, Default)]
+#[derive(Resource, Default)]
 pub struct EntityTreeFilterState {
     applied: String,
     expanded_before: Option<HashSet<InspectableEntity>>,
     auto_expanded: HashSet<InspectableEntity>,
     filter_note: Option<String>,
+    filtered: Option<FilteredTree>,
 }
 
 /// A panel listing the entities of the inspected world as an expandable tree.
@@ -326,7 +300,6 @@ pub fn entity_tree_body() -> impl Scene {
                 min_height: px(0),
             }
             on(tree_view_self_update)
-            on(tree_view_expand_self_update)
             on(inspector_tree_selected)
             on(inspector_tree_expanded)
         ]
@@ -499,14 +472,15 @@ pub(crate) fn entity_tree_sync_systems() -> ScheduleConfigs<ScheduleSystem> {
         tick_entity_tree_sync.run_if(entity_tree_visible),
         prepare_tree_reveal.run_if(entity_tree_visible),
         (
+            prepare_entity_tree_filter,
             read_entity_tree
                 .pipe(expand_collapse::<EntityTreeExpanded, _>())
                 .pipe(flatten_tree())
                 .pipe(run_diff)
-                .pipe(apply_diff::<EntityTreeSlot, _, _, _>(entity_tree_row)),
-            sync_entity_row_ui,
+                .pipe(apply_diff_with::<EntityTreeSlot, _, _>(
+                    EntityTreeRowHandler,
+                )),
             sync_entity_tree_filter_note,
-            rebuild_index,
             restore_selection,
         )
             .chain()
@@ -577,10 +551,7 @@ fn scroll_revealed_row_into_view(world: &mut World) {
     let Some(target) = world.resource::<TreeReveal>().0 else {
         return;
     };
-    let Some(row) = world
-        .resource::<TreeRowIndex>()
-        .row(target, InspectorSource::Local)
-    else {
+    let Some(row) = find_entity_row(world, target, InspectorSource::Local) else {
         return;
     };
     let header = child_with::<FeathersTreeItemHeader>(world, row).unwrap_or(row);
@@ -594,7 +565,7 @@ fn scroll_revealed_row_into_view(world: &mut World) {
     world.trigger(ScrollIntoView::new(header));
 }
 
-fn read_entity_tree(world: &mut World) -> Vec<DiffTreeItem<EntityTreeRow>> {
+fn prepare_entity_tree_filter(world: &mut World) {
     let query = world
         .get_resource::<EntityTreeFilter>()
         .map(|filter| filter.0.trim().to_string())
@@ -627,69 +598,26 @@ fn read_entity_tree(world: &mut World) -> Vec<DiffTreeItem<EntityTreeRow>> {
         world.resource_mut::<EntityTreeExpanded>().expanded = restore.clone();
     }
 
-    let (filter_parents, filter_note, items) = {
-        let sources = Sources::new(world);
-        let roots = sources.roots();
-        let pattern = FuzzyPattern::new(&query);
-        let filter = (!pattern.is_empty()).then(|| FilteredTree::new(world, &roots, &pattern));
-        let filter_note = filter
-            .as_ref()
-            .filter(|filter| filter.total > MAX_FILTER_RESULTS)
-            .map(|filter| format!("Showing {MAX_FILTER_RESULTS} of {} matches", filter.total));
-
-        let filter_parents: Option<Vec<InspectableEntity>> = filter
-            .as_ref()
-            .map(|f| f.parents.iter().cloned().collect());
-        let auto_expanded = &world.resource::<EntityTreeFilterState>().auto_expanded;
-        let mut effective_expanded = world.resource::<EntityTreeExpanded>().expanded.clone();
-        if let Some(parents) = &filter_parents {
-            for parent in parents {
-                if !auto_expanded.contains(parent) {
-                    effective_expanded.insert(parent.clone());
-                }
-            }
-        }
-        let collapsed_headers = &world.resource::<EntityTreeExpanded>().collapsed_headers;
-
-        let shown = ShownTree {
-            sources: &sources,
-            filter: filter.as_ref(),
-        };
-
-        let mut headers = Vec::with_capacity(roots.len());
-        for (source, root_entities) in &roots {
-            let children = if collapsed_headers.contains(source) {
-                Vec::new()
-            } else {
-                root_entities
-                    .iter()
-                    .filter(|root| shown.keeps(root))
-                    .filter_map(|root| build_entity_node(&shown, &effective_expanded, root))
-                    .collect()
-            };
-            headers.push(DiffTreeItem {
-                data: EntityTreeRow {
-                    id: EntityTreeNodeId::Header(*source),
-                    kind: EntityTreeRowKind::Header {
-                        source: *source,
-                        label: header_label(*source),
-                    },
-                },
-                children,
-                expanded: true,
-            });
-        }
-
-        (filter_parents, filter_note, headers)
+    let pattern = FuzzyPattern::new(&query);
+    let filtered = if pattern.is_empty() {
+        None
+    } else {
+        let roots = Sources::new(world).roots();
+        Some(FilteredTree::new(world, &roots, &pattern))
     };
 
-    if let Some(parents) = filter_parents {
+    let filter_note = filtered
+        .as_ref()
+        .filter(|filter| filter.total > MAX_FILTER_RESULTS)
+        .map(|filter| format!("Showing {MAX_FILTER_RESULTS} of {} matches", filter.total));
+
+    if let Some(filter) = &filtered {
         let mut newly_expanded = Vec::new();
         {
             let mut state = world.resource_mut::<EntityTreeFilterState>();
-            for parent in parents {
+            for parent in &filter.parents {
                 if state.auto_expanded.insert(parent.clone()) {
-                    newly_expanded.push(parent);
+                    newly_expanded.push(parent.clone());
                 }
             }
         }
@@ -701,8 +629,46 @@ fn read_entity_tree(world: &mut World) -> Vec<DiffTreeItem<EntityTreeRow>> {
         }
     }
 
-    world.resource_mut::<EntityTreeFilterState>().filter_note = filter_note;
-    items
+    let mut state = world.resource_mut::<EntityTreeFilterState>();
+    state.filter_note = filter_note;
+    state.filtered = filtered;
+}
+
+fn read_entity_tree(world: &World) -> Vec<DiffTreeItem<EntityTreeRow>> {
+    let sources = Sources::new(world);
+    let roots = sources.roots();
+    let expanded = world.resource::<EntityTreeExpanded>();
+    let filtered = world.resource::<EntityTreeFilterState>().filtered.as_ref();
+
+    let shown = ShownTree {
+        sources: &sources,
+        filter: filtered,
+    };
+
+    let mut headers = Vec::with_capacity(roots.len());
+    for (source, root_entities) in &roots {
+        let children = if expanded.collapsed_headers.contains(source) {
+            Vec::new()
+        } else {
+            root_entities
+                .iter()
+                .filter(|root| shown.keeps(root))
+                .filter_map(|root| build_entity_node(&shown, &expanded.expanded, root))
+                .collect()
+        };
+        headers.push(DiffTreeItem {
+            data: EntityTreeRow {
+                id: EntityTreeNodeId::Header(*source),
+                kind: EntityTreeRowKind::Header {
+                    source: *source,
+                    label: header_label(*source),
+                },
+            },
+            children,
+            expanded: true,
+        });
+    }
+    headers
 }
 
 fn build_entity_node(
@@ -768,15 +734,21 @@ fn sync_entity_tree_filter_note(
     }
 }
 
-fn sync_entity_row_ui(world: &mut World) {
-    let added: Vec<(Entity, FlatDiffTreeItem<EntityTreeRow>)> = world
-        .query_filtered::<(Entity, &DiffData<FlatDiffTreeItem<EntityTreeRow>>), Added<DiffData<FlatDiffTreeItem<EntityTreeRow>>>>()
-        .iter(world)
-        .map(|(row, data)| (row, data.0.clone()))
-        .collect();
+struct EntityTreeRowHandler;
 
-    for (row, flat) in added {
-        match &flat.data.kind {
+impl DiffHandler<FlatDiffTreeItem<EntityTreeRow>> for EntityTreeRowHandler {
+    fn insert(
+        &mut self,
+        flat: &FlatDiffTreeItem<EntityTreeRow>,
+        _world: &World,
+        commands: &mut Commands,
+    ) -> Entity {
+        let row = commands.spawn_scene(entity_tree_row(flat)).id();
+        if flat.expanded {
+            commands.entity(row).insert(Expanded);
+        }
+        let flat = flat.clone();
+        commands.queue(move |world: &mut World| match &flat.data.kind {
             EntityTreeRowKind::Header { .. } => {
                 if let Some(parent) = world.get::<ChildOf>(row).map(ChildOf::parent)
                     && let Some(mut node) = world.get_mut::<Node>(parent)
@@ -784,16 +756,10 @@ fn sync_entity_row_ui(world: &mut World) {
                     node.row_gap = px(2);
                 }
                 style_row(world, row, true);
-                if flat.expanded {
-                    world.entity_mut(row).insert(Expanded);
-                }
             }
             EntityTreeRowKind::Entity(data) => {
                 style_row(world, row, data.expandable);
                 sync_row_guides(world, row, flat.depth as u32);
-                if flat.expanded {
-                    world.entity_mut(row).insert(Expanded);
-                }
                 if let Some(hidden) = data.eye {
                     spawn_eye(world, row, data.inspected, hidden);
                 }
@@ -803,86 +769,88 @@ fn sync_entity_row_ui(world: &mut World) {
                     write_label(world, label_entity, data.label.clone());
                 }
             }
-        }
+        });
+        row
     }
 
-    let changed: Vec<(Entity, FlatDiffTreeItem<EntityTreeRow>)> = world
-        .query_filtered::<(Entity, &DiffData<FlatDiffTreeItem<EntityTreeRow>>), Changed<DiffData<FlatDiffTreeItem<EntityTreeRow>>>>()
-        .iter(world)
-        .map(|(row, data)| (row, data.0.clone()))
-        .collect();
-
-    for (row, flat) in changed {
-        let level = flat.depth as u32;
-        if let EntityTreeRowKind::Entity(data) = &flat.data.kind {
-            if eye_state(world, row) != data.eye {
-                if let Some(eye) = row_eye(world, row) {
-                    world.entity_mut(eye).despawn();
-                }
-                if let Some(hidden) = data.eye {
-                    spawn_eye(world, row, data.inspected, hidden);
-                }
+    fn update(
+        &mut self,
+        row: Entity,
+        old: &FlatDiffTreeItem<EntityTreeRow>,
+        new: &FlatDiffTreeItem<EntityTreeRow>,
+        world: &World,
+        commands: &mut Commands,
+    ) -> Option<Entity> {
+        let has_expanded = world.entity(row).contains::<Expanded>();
+        if new.expanded != has_expanded {
+            if new.expanded {
+                commands.entity(row).insert(Expanded);
+            } else {
+                commands.entity(row).remove::<Expanded>();
             }
+        }
 
-            if let Some(label_entity) = row_label_entity(world, row) {
-                let color = row_label_color(data.hidden);
-                let mut color_changed = false;
-                if world
-                    .get::<ThemeTextColor>(label_entity)
-                    .is_some_and(|current| current.0 != color)
-                {
-                    world
-                        .entity_mut(label_entity)
-                        .insert(ThemeTextColor(color));
-                    color_changed = true;
-                }
-                let label_changed =
-                    world.get::<InspectorRowLabel>(label_entity) != Some(&data.label);
-                if label_changed || (color_changed && !data.label.matched.is_empty()) {
-                    write_label(world, label_entity, data.label.clone());
-                }
+        let EntityTreeRowKind::Entity(data) = &new.data.kind else {
+            return None;
+        };
+        let old_data = match &old.data.kind {
+            EntityTreeRowKind::Entity(old_data) => Some(old_data),
+            _ => None,
+        };
+
+        if old_data.is_none_or(|o| o.eye != data.eye) || eye_state(world, row) != data.eye {
+            if let Some(eye) = row_eye(world, row) {
+                commands.entity(eye).try_despawn();
             }
+            if let Some(hidden) = data.eye {
+                let inspected = data.inspected;
+                commands.queue(move |world: &mut World| {
+                    spawn_eye(world, row, inspected, hidden);
+                });
+            }
+        }
 
-            let level_changed = world
-                .get::<TreeItem>(row)
-                .is_some_and(|item| item.level != level);
-            let expandable_changed = world
-                .get::<TreeItem>(row)
-                .is_some_and(|item| item.expandable != data.expandable);
-            if level_changed || expandable_changed {
+        if let Some(label_entity) = row_label_entity(world, row) {
+            let color = row_label_color(data.hidden);
+            let color_changed = world
+                .get::<ThemeTextColor>(label_entity)
+                .is_some_and(|current| current.0 != color);
+            if color_changed {
+                commands.entity(label_entity).insert(ThemeTextColor(color));
+            }
+            let label_changed = world.get::<InspectorRowLabel>(label_entity) != Some(&data.label);
+            if label_changed || (color_changed && !data.label.matched.is_empty()) {
+                let label = data.label.clone();
+                commands.queue(move |world: &mut World| {
+                    write_label(world, label_entity, label);
+                });
+            }
+        }
+
+        let level = new.depth as u32;
+        let level_changed = world
+            .get::<TreeItem>(row)
+            .is_some_and(|item| item.level != level);
+        let expandable_changed = world
+            .get::<TreeItem>(row)
+            .is_some_and(|item| item.expandable != data.expandable);
+        if level_changed || expandable_changed {
+            let expandable = data.expandable;
+            commands.queue(move |world: &mut World| {
                 if let Some(mut item) = world.get_mut::<TreeItem>(row) {
                     item.level = level;
-                    item.expandable = data.expandable;
+                    item.expandable = expandable;
                 }
                 if expandable_changed {
-                    show_leaf_dot(world, row, !data.expandable);
+                    show_leaf_dot(world, row, !expandable);
                 }
                 if level_changed {
                     sync_row_guides(world, row, level);
                 }
-            }
+            });
         }
-    }
 
-    let expand_updates: Vec<(Entity, bool)> = world
-        .query::<(
-            Entity,
-            &DiffData<FlatDiffTreeItem<EntityTreeRow>>,
-            Has<Expanded>,
-        )>()
-        .iter(world)
-        .filter_map(|(row, flat, has_expanded)| {
-            (flat.expanded != has_expanded).then_some((row, flat.expanded))
-        })
-        .collect();
-    for (row, expand) in expand_updates {
-        if let Ok(mut ent) = world.get_entity_mut(row) {
-            if expand {
-                ent.insert(Expanded);
-            } else {
-                ent.remove::<Expanded>();
-            }
-        }
+        None
     }
 }
 
@@ -1121,6 +1089,7 @@ impl ShownTree<'_> {
 
 /// The [`TreeItemChildren`] container inside `tree_view` that holds its root rows, or `tree_view`
 /// itself when it has none.
+#[cfg(test)]
 pub(crate) fn rows_container(world: &World, tree_view: Entity) -> Entity {
     child_with::<TreeItemChildren>(world, tree_view).unwrap_or(tree_view)
 }
@@ -1197,38 +1166,14 @@ pub(crate) fn clear_rows(world: &mut World) {
     {
         slot.clear();
     }
-    if let Some(mut index) = world.get_resource_mut::<TreeRowIndex>() {
-        *index = TreeRowIndex::default();
-    }
     if let Some(mut expanded) = world.get_resource_mut::<EntityTreeExpanded>() {
         *expanded = EntityTreeExpanded::default();
     }
     if let Some(mut state) = world.get_resource_mut::<EntityTreeFilterState>() {
         state.expanded_before = None;
         state.auto_expanded.clear();
+        state.filtered = None;
     }
-}
-
-fn rebuild_index(world: &mut World) {
-    let mut source_to_row = HashMap::new();
-    let mut row_to_source = HashMap::new();
-    for (entity, row) in world.query::<(Entity, &InspectorHeaderRow)>().iter(world) {
-        source_to_row.insert(row.source, entity);
-        row_to_source.insert(entity, row.source);
-    }
-
-    let mut inspectable_to_row = HashMap::new();
-    let mut row_to_inspectable = HashMap::new();
-    for (entity, row) in world.query::<(Entity, &InspectorEntityRow)>().iter(world) {
-        inspectable_to_row.insert(InspectableEntity::new(row.inspected, row.source), entity);
-        row_to_inspectable.insert(entity, InspectableEntity::new(row.inspected, row.source));
-    }
-
-    let mut index = world.resource_mut::<TreeRowIndex>();
-    index.source_to_row = source_to_row;
-    index.row_to_source = row_to_source;
-    index.inspectable_to_row = inspectable_to_row;
-    index.row_to_inspectable = row_to_inspectable;
 }
 
 /// Points the tree views' [`SelectedTreeItem`] at the row of the [`InspectorSelection`].
@@ -1237,30 +1182,24 @@ fn rebuild_index(world: &mut World) {
 /// [`SelectedTreeItem`] is cleared then and set again once the row is back.
 /// [`InspectorSelection`] itself is left alone, and a selected header row stays selected while
 /// nothing is inspected.
-fn restore_selection(world: &mut World) {
-    let selection = world
-        .get_resource::<InspectorSelection>()
-        .and_then(|selection| selection.0.clone());
-    let row = selection.as_ref().and_then(|selected| {
-        world
-            .resource::<TreeRowIndex>()
-            .row(selected.entity, selected.source)
+fn restore_selection(
+    selection: Res<InspectorSelection>,
+    rows: Query<(Entity, &InspectorEntityRow)>,
+    headers: Query<(), With<InspectorHeaderRow>>,
+    mut trees: Query<&mut SelectedTreeItem, With<InspectorTreeView>>,
+) {
+    let selection = selection.0.as_ref();
+    let row = selection.and_then(|selected| {
+        rows.iter()
+            .find(|(_, row)| row.inspected == selected.entity && row.source == selected.source)
+            .map(|(entity, _)| entity)
     });
-    let trees: Vec<Entity> = world
-        .query_filtered::<Entity, With<InspectorTreeView>>()
-        .iter(world)
-        .collect();
-    for tree in trees {
-        let header_selected = world
-            .get::<SelectedTreeItem>(tree)
-            .and_then(|selected| selected.0)
-            .is_some_and(|row| world.get::<InspectorHeaderRow>(row).is_some());
+    for mut selected in &mut trees {
+        let header_selected = selected.0.is_some_and(|row| headers.contains(row));
         if selection.is_none() && header_selected {
             continue;
         }
-        if let Some(mut selected) = world.get_mut::<SelectedTreeItem>(tree)
-            && selected.0 != row
-        {
+        if selected.0 != row {
             selected.0 = row;
         }
     }
@@ -1862,11 +1801,7 @@ mod tests {
             .find_map(|(header, source)| (source == remote).then_some(header))
             .unwrap();
         assert_eq!(row_sources(app.world(), remote_header), [parent]);
-        let row = app
-            .world()
-            .resource::<TreeRowIndex>()
-            .row(parent, remote)
-            .unwrap();
+        let row = find_entity_row(app.world(), parent, remote).unwrap();
         let label = row_label_entity(app.world(), row).unwrap();
         assert_eq!(app.world().get::<Text>(label).unwrap().0, "Remote");
         assert!(app.world().get::<TreeItem>(row).unwrap().expandable);
@@ -1902,11 +1837,7 @@ mod tests {
         app.world_mut().resource_mut::<EntityTreeSync>().set_dirty();
         app.update();
 
-        let row = app
-            .world()
-            .resource::<TreeRowIndex>()
-            .row(target, InspectorSource::Local)
-            .unwrap();
+        let row = find_entity_row(app.world(), target, InspectorSource::Local).unwrap();
         let header = child_with::<FeathersTreeItemHeader>(app.world(), row).unwrap_or(row);
         app.world_mut().entity_mut(header).insert(ComputedNode {
             size: bevy_math::Vec2::splat(10.0),
@@ -1999,17 +1930,9 @@ mod tests {
         assert!(!sources.contains(&panel));
         assert!(sources.contains(&parent));
         assert!(sources.contains(&sibling));
-        let parent_row = app
-            .world()
-            .resource::<TreeRowIndex>()
-            .row(parent, InspectorSource::Local)
-            .unwrap();
+        let parent_row = find_entity_row(app.world(), parent, InspectorSource::Local).unwrap();
         assert!(app.world().get::<TreeItem>(parent_row).unwrap().expandable);
-        let sibling_row = app
-            .world()
-            .resource::<TreeRowIndex>()
-            .row(sibling, InspectorSource::Local)
-            .unwrap();
+        let sibling_row = find_entity_row(app.world(), sibling, InspectorSource::Local).unwrap();
         assert!(!app.world().get::<TreeItem>(sibling_row).unwrap().expandable);
 
         app.world_mut().entity_mut(sibling).despawn();
@@ -2019,11 +1942,7 @@ mod tests {
         let sources = row_sources(app.world(), local_header);
         assert_eq!(sources.len(), 1);
         assert!(sources.contains(&parent));
-        assert!(app
-            .world()
-            .resource::<TreeRowIndex>()
-            .row(sibling, InspectorSource::Local)
-            .is_none());
+        assert!(find_entity_row(app.world(), sibling, InspectorSource::Local).is_none());
     }
 
     fn spawn_tree(app: &mut App) -> (Entity, Entity) {
@@ -2061,17 +1980,11 @@ mod tests {
     }
 
     fn row_of(app: &App, inspected: Entity) -> Entity {
-        app.world()
-            .resource::<TreeRowIndex>()
-            .row(inspected, InspectorSource::Local)
-            .unwrap()
+        find_entity_row(app.world(), inspected, InspectorSource::Local).unwrap()
     }
 
     fn has_row(app: &App, inspected: Entity) -> bool {
-        app.world()
-            .resource::<TreeRowIndex>()
-            .row(inspected, InspectorSource::Local)
-            .is_some()
+        find_entity_row(app.world(), inspected, InspectorSource::Local).is_some()
     }
 
     fn child_rows(app: &App, inspected: Entity) -> Vec<Entity> {
@@ -2345,10 +2258,6 @@ mod tests {
         assert!(!is_expanded(&app, room));
 
         set_filter(&mut app, "target");
-        let level_row = row_of(&app, level);
-        app.world_mut().entity_mut(level_row).remove::<Expanded>();
-
-        // The filter expanded Room's row before Level was collapsed, so it is still indexed.
         let room_row = row_of(&app, room);
         app.world_mut().trigger(TreeItemExpandChange {
             tree,
@@ -2616,10 +2525,7 @@ mod tests {
             .find_map(|(header, source)| (source == remote).then_some(header))
             .unwrap();
         let remote_row = |app: &App, inspected: Entity| {
-            app.world()
-                .resource::<TreeRowIndex>()
-                .row(inspected, remote)
-                .unwrap()
+            find_entity_row(app.world(), inspected, remote).unwrap()
         };
         let remote_label = |app: &App, inspected: Entity| {
             let label = row_label_entity(app.world(), remote_row(app, inspected)).unwrap();

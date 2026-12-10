@@ -18,7 +18,7 @@ use bevy_ecs::{
     event::EntityEvent,
     observer::On,
     reflect::{AppTypeRegistry, ReflectComponent},
-    system::{Commands, Query, ResMut},
+    system::{Commands, Query},
     world::World,
 };
 use bevy_feathers::controls::OptionIndex;
@@ -36,53 +36,56 @@ use bevy_reflect::{
     GetPath, PartialReflect, ReflectRef, TypeInfo, TypeRegistry,
 };
 use bevy_text::{EditableText, TextEditChange};
+use bevy_ui::diff::DiffData;
 use bevy_ui_widgets::{NumericValue, ValueChange};
 
 use super::{
     annotations::clamp_to_range,
-    rows::{apply_value, color_to_hex, replace_text},
+    rows::{color_to_hex, replace_text},
     sync::refresh_details_panel,
     ticks::record_inspector_write,
     walk::{scalar_value, walk_entries},
-    ComponentKey, DetailsIndex, FieldEdit, FieldValue, InspectorField,
+    ComponentKey, DetailsItem, DetailsItemKind, DetailsSyncState, FieldEdit, FieldValue,
+    InspectorField,
 };
 use crate::{InspectorSource, InspectorSources};
 
-/// Records a widget's new value, writes it back into the widget and emits a [`FieldEdit`] for the
-/// entity the panel was built for.
+/// Emits a [`FieldEdit`] for the entity the panel's card was built for.
 ///
-/// `value` maps the value the widget last showed to the new one, or returns `None` to skip the
-/// change. The feathers controls do not update themselves when the user changes them, so the
-/// widget only shows the new value once it is written back.
+/// `value` maps the value currently shown in the card's [`DiffData<DetailsItem>`] to the new
+/// one, or returns `None` to skip the change.
 pub(super) fn emit_field_edit(
     widget: Entity,
     value: impl FnOnce(&FieldValue) -> Option<FieldValue>,
     fields: &Query<&InspectorField>,
-    index: &mut DetailsIndex,
+    cards: &Query<&DiffData<DetailsItem>>,
     commands: &mut Commands,
 ) {
     let Ok(field) = fields.get(widget) else {
         return;
     };
-    let Some(selection) = index.selection.clone() else {
+    let Some((target, current)) = cards.iter().find_map(|card| {
+        let DetailsItemKind::Component(card) = &card.kind else {
+            return None;
+        };
+        if card.details.key != field.component {
+            return None;
+        }
+        card.details
+            .fields
+            .iter()
+            .find(|entry| entry.path == field.path)
+            .map(|entry| (card.target.clone(), &entry.value))
+    }) else {
         return;
     };
-    let Some(stored) = index
-        .fields
-        .get_mut(&(field.component.clone(), field.path.clone()))
-    else {
-        return;
-    };
-    let Some(value) = value(&stored.value) else {
+    let Some(value) = value(current) else {
         return;
     };
 
-    stored.value = value.clone();
-    let displayed = stored.clone();
-    commands.queue(move |world: &mut World| apply_value(world, &displayed, &displayed.value));
     commands.trigger(FieldEdit {
-        entity: selection.entity,
-        source: selection.source,
+        entity: target.entity,
+        source: target.source,
         component: field.component.0.to_string(),
         path: field.path.clone(),
         value,
@@ -93,17 +96,11 @@ pub(super) fn emit_field_edit(
 pub(crate) fn inspector_field_bool_changed(
     change: On<ValueChange<bool>>,
     fields: Query<&InspectorField>,
-    mut index: ResMut<DetailsIndex>,
+    cards: Query<&DiffData<DetailsItem>>,
     mut commands: Commands,
 ) {
     let value = FieldValue::Bool(change.value);
-    emit_field_edit(
-        change.source,
-        |_| Some(value),
-        &fields,
-        &mut index,
-        &mut commands,
-    );
+    emit_field_edit(change.source, |_| Some(value), &fields, &cards, &mut commands);
 }
 
 macro_rules! number_changed_observer {
@@ -112,7 +109,7 @@ macro_rules! number_changed_observer {
         pub(crate) fn $name(
             change: On<ValueChange<$number>>,
             fields: Query<&InspectorField>,
-            mut index: ResMut<DetailsIndex>,
+            cards: Query<&DiffData<DetailsItem>>,
             mut commands: Commands,
         ) {
             let value = FieldValue::Number(NumericValue::$variant(change.value));
@@ -120,7 +117,7 @@ macro_rules! number_changed_observer {
                 change.source,
                 |_| Some(value),
                 &fields,
-                &mut index,
+                &cards,
                 &mut commands,
             );
         }
@@ -141,7 +138,7 @@ pub(crate) fn inspector_field_text_changed(
     change: On<TextEditChange>,
     texts: Query<&EditableText>,
     fields: Query<&InspectorField>,
-    mut index: ResMut<DetailsIndex>,
+    cards: Query<&DiffData<DetailsItem>>,
     mut commands: Commands,
 ) {
     let widget = change.event_target();
@@ -157,7 +154,7 @@ pub(crate) fn inspector_field_text_changed(
             _ => Some(FieldValue::Text(text)),
         },
         &fields,
-        &mut index,
+        &cards,
         &mut commands,
     );
 }
@@ -167,7 +164,7 @@ pub(crate) fn inspector_field_hex_entered(
     key: On<FocusedInput<KeyboardInput>>,
     texts: Query<&EditableText>,
     fields: Query<&InspectorField>,
-    mut index: ResMut<DetailsIndex>,
+    cards: Query<&DiffData<DetailsItem>>,
     mut commands: Commands,
 ) {
     if key.input.state != ButtonState::Pressed
@@ -179,7 +176,7 @@ pub(crate) fn inspector_field_hex_entered(
         key.event_target(),
         &texts,
         &fields,
-        &mut index,
+        &cards,
         &mut commands,
     );
 }
@@ -189,14 +186,14 @@ pub(crate) fn inspector_field_hex_focus_lost(
     focus_lost: On<FocusLost>,
     texts: Query<&EditableText>,
     fields: Query<&InspectorField>,
-    mut index: ResMut<DetailsIndex>,
+    cards: Query<&DiffData<DetailsItem>>,
     mut commands: Commands,
 ) {
     commit_hex_color(
         focus_lost.event_target(),
         &texts,
         &fields,
-        &mut index,
+        &cards,
         &mut commands,
     );
 }
@@ -209,7 +206,7 @@ fn commit_hex_color(
     widget: Entity,
     texts: &Query<&EditableText>,
     fields: &Query<&InspectorField>,
-    index: &mut DetailsIndex,
+    cards: &Query<&DiffData<DetailsItem>>,
     commands: &mut Commands,
 ) {
     let Ok(editable) = texts.get(widget) else {
@@ -234,7 +231,7 @@ fn commit_hex_color(
             }
         },
         fields,
-        index,
+        cards,
         commands,
     );
     if let Some(hex) = restore {
@@ -246,7 +243,7 @@ fn commit_hex_color(
 pub(crate) fn inspector_field_color_changed(
     change: On<ValueChange<Color>>,
     fields: Query<&InspectorField>,
-    mut index: ResMut<DetailsIndex>,
+    cards: Query<&DiffData<DetailsItem>>,
     mut commands: Commands,
 ) {
     let value = change.value;
@@ -257,7 +254,7 @@ pub(crate) fn inspector_field_color_changed(
             _ => Some(FieldValue::Color(value)),
         },
         &fields,
-        &mut index,
+        &cards,
         &mut commands,
     );
 }
@@ -285,7 +282,7 @@ pub(crate) fn inspector_field_variant_changed(
     change: On<ValueChange<Entity>>,
     options: Query<&OptionIndex>,
     fields: Query<&InspectorField>,
-    mut index: ResMut<DetailsIndex>,
+    cards: Query<&DiffData<DetailsItem>>,
     mut commands: Commands,
 ) {
     let Ok(option) = options.get(change.value) else {
@@ -302,7 +299,7 @@ pub(crate) fn inspector_field_variant_changed(
             _ => None,
         },
         &fields,
-        &mut index,
+        &cards,
         &mut commands,
     );
 }
@@ -395,6 +392,7 @@ fn write_field_edit(world: &mut World, edit: &FieldEdit) {
                 id,
             );
         }
+        refresh_details_panel(world);
     }
     if write == FieldWrite::Rejected && !typing_a_char {
         warn!(
@@ -403,6 +401,12 @@ fn write_field_edit(world: &mut World, edit: &FieldEdit) {
         );
     }
     if !held {
+        if let Some(mut state) = world.get_resource_mut::<DetailsSyncState>() {
+            *state
+                .revert_revisions
+                .entry(ComponentKey::from(edit.component.as_str()))
+                .or_default() += 1;
+        }
         refresh_details_panel(world);
     }
 }

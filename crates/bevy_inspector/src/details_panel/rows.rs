@@ -13,7 +13,7 @@ use bevy_ecs::{
     event::EntityEvent,
     hierarchy::{ChildOf, Children},
     observer::On,
-    system::{Commands, Query, ResMut},
+    system::{Commands, Query},
     world::World,
 };
 use bevy_feathers::{
@@ -35,8 +35,8 @@ use bevy_log::warn;
 use bevy_scene::{bsn, on, Scene, WorldSceneExt};
 use bevy_text::{EditableText, FontSource, FontWeight, LineBreak, TextEdit, TextLayout};
 use bevy_ui::{
-    percent, px, widget::Text, AlignItems, Checked, Display, FlexDirection, Node, Overflow, UiRect,
-    Val,
+    diff::DiffData, percent, px, widget::Text, AlignItems, Checked, Display, FlexDirection, Node,
+    Overflow, UiRect, Val,
 };
 use bevy_ui_widgets::{Activate, ValueChange};
 
@@ -49,13 +49,13 @@ use super::{
     },
     ticks::{UNWRITTEN_BAR, WRITE_BAR_WIDTH},
     walk::join,
-    ComponentDetails, DetailsIndex, FieldEntry, FieldValue, FieldWidget, InspectorField,
-    InspectorFieldGroupBody, InspectorFieldGroupToggle, InspectorSegment, CARD_PADDING,
-    CARD_RADIUS, INDENT,
+    ComponentDetails, DetailsItem, FieldEntry, FieldValue, InspectorField, InspectorFieldGroupBody,
+    InspectorFieldGroupToggle, InspectorFieldWidget, InspectorSegment, CARD_PADDING, CARD_RADIUS,
+    INDENT,
 };
 use crate::{column_split::ColumnSplitLeading, entity_tree::InspectorUi};
 
-/// Spawns the rows of `entries` into `container` and tracks their widgets in [`DetailsIndex`].
+/// Spawns the rows of `entries` into `container` and tags their widgets with [`InspectorFieldWidget`].
 ///
 /// The fields of a vector are shown side by side under one label, and the fields of any other
 /// struct are grouped in a block of their own. `depth` is the nesting level of the entries spawned
@@ -99,7 +99,7 @@ pub(super) fn spawn_fields(
     }
 }
 
-/// Records `entity` as the widget showing `entry` in [`DetailsIndex`].
+/// Records [`InspectorFieldWidget`] metadata directly on `entity`.
 fn track_widget(
     world: &mut World,
     component: &ComponentDetails,
@@ -108,15 +108,14 @@ fn track_widget(
     text: Option<Entity>,
     row: Option<Entity>,
 ) {
-    world.resource_mut::<DetailsIndex>().fields.insert(
-        (component.key.clone(), entry.path.clone()),
-        FieldWidget {
-            entity,
+    if let Ok(mut ent) = world.get_entity_mut(entity) {
+        ent.insert(InspectorFieldWidget {
+            component: component.key.clone(),
+            path: entry.path.clone(),
             text,
             row,
-            value: entry.value.clone(),
-        },
-    );
+        });
+    }
 }
 
 /// The names of the vector axes, and the color of the strip marking each one.
@@ -198,13 +197,7 @@ fn spawn_vector_row(
             component: component.key.clone(),
             path: axis_entry.path.clone(),
         });
-        let widget = FieldWidget {
-            entity: input,
-            text: None,
-            row: Some(row),
-            value: axis_entry.value.clone(),
-        };
-        apply_value(world, &widget, &axis_entry.value);
+        apply_value(world, input, None, &axis_entry.value);
         track_widget(world, component, axis_entry, input, None, Some(row));
     }
 }
@@ -369,17 +362,17 @@ fn spawn_field_row(
 
     spawn_row_label(world, row, entry.label.clone(), !stacked)?;
 
-    let widget = spawn_widget(world, row, entry)?;
+    let (widget_entity, widget_text) = spawn_widget(world, row, entry)?;
     if !matches!(entry.value, FieldValue::Variant { .. }) {
-        apply_value(world, &widget, &entry.value);
+        apply_value(world, widget_entity, widget_text, &entry.value);
     }
 
     let inputs = match entry.value {
         FieldValue::Bool(_)
         | FieldValue::Number(_)
         | FieldValue::Text(_)
-        | FieldValue::Variant { .. } => [Some(widget.entity), None],
-        FieldValue::Color(_) => [Some(widget.entity), widget.text],
+        | FieldValue::Variant { .. } => [Some(widget_entity), None],
+        FieldValue::Color(_) => [Some(widget_entity), widget_text],
         FieldValue::Label(_) => [None, None],
     };
     for input in inputs.into_iter().flatten() {
@@ -396,8 +389,8 @@ fn spawn_field_row(
         world,
         component,
         entry,
-        widget.entity,
-        widget.text,
+        widget_entity,
+        widget_text,
         Some(row),
     );
     Some(())
@@ -446,6 +439,15 @@ fn spawn_number_input(
 
 /// The number of variants an enum with only unit variants needs to show as a segmented control.
 const SEGMENTS: core::ops::RangeInclusive<usize> = 2..=3;
+
+/// Whether `entry` is rendered with an inline segmented button control rather than a select dropdown.
+pub(super) fn uses_segments(entry: &FieldEntry) -> bool {
+    matches!(
+        &entry.value,
+        FieldValue::Variant { variants, .. }
+            if entry.unit_enum && SEGMENTS.contains(&variants.len())
+    )
+}
 
 /// Spawns a row of buttons, one for each of `labels`, with the `selected` one highlighted.
 fn spawn_segmented(
@@ -518,7 +520,7 @@ pub(crate) fn inspector_field_segment_activated(
     activate: On<Activate>,
     segments: Query<(&InspectorSegment, &ChildOf)>,
     fields: Query<&InspectorField>,
-    mut index: ResMut<DetailsIndex>,
+    cards: Query<&DiffData<DetailsItem>>,
     mut commands: Commands,
 ) {
     let Ok((segment, child_of)) = segments.get(activate.event_target()) else {
@@ -538,12 +540,12 @@ pub(crate) fn inspector_field_segment_activated(
             _ => None,
         },
         &fields,
-        &mut index,
+        &cards,
         &mut commands,
     );
 }
 
-fn spawn_widget(world: &mut World, row: Entity, entry: &FieldEntry) -> Option<FieldWidget> {
+fn spawn_widget(world: &mut World, row: Entity, entry: &FieldEntry) -> Option<(Entity, Option<Entity>)> {
     let value = &entry.value;
     let entity = match value {
         FieldValue::Bool(_) => spawn_child_scene(
@@ -589,12 +591,7 @@ fn spawn_widget(world: &mut World, row: Entity, entry: &FieldEntry) -> Option<Fi
                 .entity_mut(text)
                 .observe(inspector_field_hex_entered)
                 .observe(inspector_field_hex_focus_lost);
-            return Some(FieldWidget {
-                entity,
-                text: Some(text),
-                row: Some(row),
-                value: value.clone(),
-            });
+            return Some((entity, Some(text)));
         }
         FieldValue::Variant { variants, selected } => {
             let labels: Vec<String> = variants
@@ -625,12 +622,7 @@ fn spawn_widget(world: &mut World, row: Entity, entry: &FieldEntry) -> Option<Fi
         }
         FieldValue::Label(text) => spawn_value_caption(world, row, text.clone())?,
     };
-    Some(FieldWidget {
-        entity,
-        text: None,
-        row: Some(row),
-        value: value.clone(),
-    })
+    Some((entity, None))
 }
 
 /// Spawns a text input sized by `width` and `flex_grow`, returning the entity holding its
@@ -681,14 +673,19 @@ fn spawn_value_caption(world: &mut World, row: Entity, text: String) -> Option<E
     Some(entity)
 }
 
-/// Shows `value` in the widgets of `widget`.
+/// Shows `value` in the widget `entity` (and optional companion hex `text` input for colors).
 ///
 /// Variant selects are left untouched, since a changed variant respawns its group instead, while
 /// segmented variant controls highlight the selected variant.
-pub(super) fn apply_value(world: &mut World, widget: &FieldWidget, value: &FieldValue) {
+pub(super) fn apply_value(
+    world: &mut World,
+    entity: Entity,
+    text_entity: Option<Entity>,
+    value: &FieldValue,
+) {
     match value {
         FieldValue::Bool(checked) => {
-            let Ok(mut entity) = world.get_entity_mut(widget.entity) else {
+            let Ok(mut entity) = world.get_entity_mut(entity) else {
                 return;
             };
             if *checked {
@@ -698,20 +695,20 @@ pub(super) fn apply_value(world: &mut World, widget: &FieldWidget, value: &Field
             }
         }
         FieldValue::Number(number) => {
-            if let Ok(mut entity) = world.get_entity_mut(widget.entity) {
+            if let Ok(mut entity) = world.get_entity_mut(entity) {
                 entity.insert(*number);
             }
         }
-        FieldValue::Text(text) => replace_text(world, Some(widget.entity), text),
+        FieldValue::Text(text) => replace_text(world, Some(entity), text),
         FieldValue::Color(color) => {
-            if let Ok(mut entity) = world.get_entity_mut(widget.entity) {
+            if let Ok(mut entity) = world.get_entity_mut(entity) {
                 entity.insert(ColorInputValue(*color));
             }
-            replace_text(world, widget.text, &color_to_hex(*color));
+            replace_text(world, text_entity, &color_to_hex(*color));
         }
         FieldValue::Variant { selected, .. } => {
             let segments: Vec<Entity> = world
-                .get::<Children>(widget.entity)
+                .get::<Children>(entity)
                 .map(|children| children.iter().copied().collect())
                 .unwrap_or_default();
             for segment in segments {
@@ -726,7 +723,7 @@ pub(super) fn apply_value(world: &mut World, widget: &FieldWidget, value: &Field
                 }
             }
         }
-        FieldValue::Label(text) => set_text(world, widget.entity, text.clone()),
+        FieldValue::Label(text) => set_text(world, entity, text.clone()),
     }
 }
 

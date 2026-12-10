@@ -10,18 +10,18 @@ fn expand_section(app: &mut App) {
 }
 
 fn section_value(app: &App, path: &str) -> String {
-    let index = app.world().resource::<DetailsIndex>();
-    let widget = &index.fields[&(SECTION_KEY.into(), path.to_string())];
-    let shown = displayed(&widget.value);
+    let widget = find_details_widget(app.world(), SECTION_KEY, path).unwrap();
+    let value = card_field_value(app, SECTION_KEY, path).unwrap();
+    let shown = displayed(&value);
     assert!(
-        has_text(app.world(), widget.entity, &shown),
+        has_text(app.world(), widget, &shown),
         "the `{path}` row does not show {shown:?}"
     );
     shown
 }
 
 fn section_group(app: &App) -> Option<Entity> {
-    app.world().resource::<DetailsIndex>().group(SECTION_KEY)
+    find_details_group(app.world(), SECTION_KEY)
 }
 
 #[test]
@@ -69,11 +69,7 @@ fn the_entity_section_starts_collapsed_and_expands_when_toggled() {
     inspect(&mut app, Subject::default());
     let group = section_group(&app).unwrap();
     assert_eq!(body_children(&mut app)[0], group);
-    assert!(app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(SECTION_KEY, "archetype")
-        .is_none());
+    assert!(find_details_widget(app.world(), SECTION_KEY, "archetype").is_none());
     let fields = fields_container(&app, SECTION_KEY);
     assert_eq!(
         app.world().get::<Node>(fields).unwrap().display,
@@ -92,11 +88,7 @@ fn the_entity_section_starts_collapsed_and_expands_when_toggled() {
     });
     app.world_mut().flush();
     refresh(&mut app);
-    assert!(app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(SECTION_KEY, "archetype")
-        .is_some());
+    assert!(find_details_widget(app.world(), SECTION_KEY, "archetype").is_some());
     assert_eq!(body_children(&mut app)[0], section_group(&app).unwrap());
 
     app.world_mut().trigger(ValueChange {
@@ -106,11 +98,7 @@ fn the_entity_section_starts_collapsed_and_expands_when_toggled() {
     });
     app.world_mut().flush();
     refresh(&mut app);
-    assert!(app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(SECTION_KEY, "archetype")
-        .is_none());
+    assert!(find_details_widget(app.world(), SECTION_KEY, "archetype").is_none());
 }
 
 #[test]
@@ -154,11 +142,7 @@ fn a_disabled_entity_shows_as_disabled() {
     inspect(&mut app, (Subject::default(), Disabled));
 
     assert_eq!(section_value(&app, "disabled"), "true");
-    assert!(app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(Subject::type_path())
-        .is_some());
+    assert!(find_details_group(app.world(), Subject::type_path()).is_some());
 }
 
 #[test]
@@ -237,11 +221,7 @@ fn an_unchanged_entity_keeps_its_row_texts_across_refreshes_except_its_spawn_age
     inspect(&mut app, Subject::default());
     settle(&mut app);
     let group = section_group(&app).unwrap();
-    let spawn_row = app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(SECTION_KEY, "spawn_tick")
-        .unwrap();
+    let spawn_row = find_details_widget(app.world(), SECTION_KEY, "spawn_tick").unwrap();
     let other_rows = |app: &mut App| {
         let ticks = text_ticks(app, group);
         ticks
@@ -333,8 +313,7 @@ fn a_remote_selection_has_no_entity_section() {
     let source = InspectorSource::Remote(RemoteSource::new("localhost", 1, WorldKind::Main));
     select(&mut app, Some(InspectableEntity::new(remote, source)));
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(index.group(Name::type_path()).is_some());
+    assert!(find_details_group(app.world(), Name::type_path()).is_some());
     assert!(section_group(&app).is_none());
 }
 
@@ -354,10 +333,9 @@ fn component_groups_follow_the_section_in_their_usual_order() {
         .iter()
         .all(|component| &*component.key.0 != SECTION_KEY));
 
-    let index = app.world().resource::<DetailsIndex>();
     let expected: Vec<Entity> = core::iter::once(SECTION_KEY)
         .chain(components.iter().map(|component| &*component.key.0))
-        .map(|key| index.group(key).unwrap())
+        .map(|key| find_details_group(app.world(), key).unwrap())
         .collect();
     assert_eq!(body_children(&mut app), expected);
 }

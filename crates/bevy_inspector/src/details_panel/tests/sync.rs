@@ -24,9 +24,13 @@ fn survives_repeated_selection_changes() {
             app.update();
         }
 
-        let index = app.world().resource::<DetailsIndex>();
-        assert!(!index.is_empty());
-        let widgets: Vec<Entity> = index.fields.values().map(|field| field.entity).collect();
+        let widgets: Vec<Entity> = app
+            .world()
+            .iter_entities()
+            .filter(|entity_ref| entity_ref.contains::<InspectorFieldWidget>())
+            .map(|entity_ref| entity_ref.id())
+            .collect();
+        assert!(!widgets.is_empty());
         for widget in widgets {
             assert!(app.world().get_entity(widget).is_ok());
         }
@@ -36,7 +40,7 @@ fn survives_repeated_selection_changes() {
     for _ in 0..5 {
         app.update();
     }
-    assert!(app.world().resource::<DetailsIndex>().is_empty());
+    assert_eq!(details_widget_count(app.world()), 0);
 }
 
 #[test]
@@ -57,22 +61,17 @@ fn rebuilds_on_selection_and_updates_values_in_place() {
         .id();
 
     app.update();
-    assert!(app.world().resource::<DetailsIndex>().is_empty());
-    assert_eq!(
-        app.world()
-            .get::<Children>(panel)
-            .map(|children| children.iter().count()),
-        Some(1)
-    );
+    assert_eq!(details_widget_count(app.world()), 0);
+    assert_eq!(body_children(&mut app).len(), 1);
+    let _ = panel;
 
     app.world_mut().resource_mut::<InspectorSelection>().0 =
         Some(InspectableEntity::new(subject, InspectorSource::Local));
     app.update();
 
     let component = Subject::type_path();
-    let index = app.world().resource::<DetailsIndex>();
-    let scale = index.widget(component, "scale").unwrap();
-    let enabled = index.widget(component, "enabled").unwrap();
+    let scale = find_details_widget(app.world(), component, "scale").unwrap();
+    let enabled = find_details_widget(app.world(), component, "enabled").unwrap();
     assert_eq!(
         app.world().get::<NumericValue>(scale),
         Some(&NumericValue::F32(1.0))
@@ -84,9 +83,11 @@ fn rebuilds_on_selection_and_updates_values_in_place() {
         .set_dirty();
     app.update();
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert_eq!(index.widget(component, "scale"), Some(scale));
-    assert_eq!(index.widget(component, "enabled"), Some(enabled));
+    assert_eq!(find_details_widget(app.world(), component, "scale"), Some(scale));
+    assert_eq!(
+        find_details_widget(app.world(), component, "enabled"),
+        Some(enabled)
+    );
     assert_eq!(
         app.world().get::<NumericValue>(scale),
         Some(&NumericValue::F32(4.0))
@@ -101,9 +102,8 @@ fn groups_start_collapsed_when_configured_and_expand_when_toggled() {
         .by_default = true;
     inspect(&mut app, Subject::default());
     let subject = Subject::type_path();
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(index.group(subject).is_some());
-    assert!(index.widget(subject, "scale").is_none());
+    assert!(find_details_group(app.world(), subject).is_some());
+    assert!(find_details_widget(app.world(), subject, "scale").is_none());
     let fields = fields_container(&app, subject);
     assert_eq!(
         app.world().get::<Node>(fields).unwrap().display,
@@ -122,11 +122,7 @@ fn groups_start_collapsed_when_configured_and_expand_when_toggled() {
     });
     app.world_mut().flush();
     refresh(&mut app);
-    assert!(app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(subject, "scale")
-        .is_some());
+    assert!(find_details_widget(app.world(), subject, "scale").is_some());
 
     app.world_mut().trigger(ValueChange {
         source: toggle,
@@ -135,11 +131,7 @@ fn groups_start_collapsed_when_configured_and_expand_when_toggled() {
     });
     app.world_mut().flush();
     refresh(&mut app);
-    assert!(app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(subject, "scale")
-        .is_none());
+    assert!(find_details_widget(app.world(), subject, "scale").is_none());
 }
 
 #[test]
@@ -204,9 +196,8 @@ fn keeps_collapsed_and_column_split_state_across_selections() {
         Some(InspectableEntity::new(other, InspectorSource::Local)),
     );
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(index.group(subject).is_some());
-    assert!(index.widget(subject, "scale").is_none());
+    assert!(find_details_group(app.world(), subject).is_some());
+    assert!(find_details_widget(app.world(), subject, "scale").is_none());
     let kept = fields_container(&app, wrapper);
     assert_eq!(kept, container);
     assert_eq!(app.world().get::<ColumnSplit>(kept).unwrap().fraction, 0.7);
@@ -225,9 +216,8 @@ fn shows_an_unreflected_component_under_a_name_based_key() {
         format!("{id:?}")
     };
     assert_eq!(&*key.0, expected);
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(index.group(&key.0).is_some());
-    assert!(index.group(Subject::type_path()).is_some());
+    assert!(find_details_group(app.world(), &key.0).is_some());
+    assert!(find_details_group(app.world(), Subject::type_path()).is_some());
     assert_eq!(component_groups(&mut app).len(), 2);
 }
 
@@ -379,10 +369,12 @@ fn separates_components_sharing_a_short_name() {
         Some(InspectableEntity::new(subject, InspectorSource::Local)),
     );
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(index.widget(first, "first").is_some());
-    assert!(index.widget(second, "second").is_some());
-    assert_ne!(index.group(first), index.group(second));
+    assert!(find_details_widget(app.world(), first, "first").is_some());
+    assert!(find_details_widget(app.world(), second, "second").is_some());
+    assert_ne!(
+        find_details_group(app.world(), first),
+        find_details_group(app.world(), second)
+    );
     assert_eq!(component_groups(&mut app).len(), 2);
 
     app.world_mut()
@@ -391,9 +383,8 @@ fn separates_components_sharing_a_short_name() {
         .insert(first.into());
     refresh(&mut app);
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(index.widget(first, "first").is_none());
-    assert!(index.widget(second, "second").is_some());
+    assert!(find_details_widget(app.world(), first, "first").is_none());
+    assert!(find_details_widget(app.world(), second, "second").is_some());
     assert_eq!(component_groups(&mut app).len(), 2);
 }
 
@@ -482,8 +473,11 @@ fn refreshing_every_kind_emits_no_edits() {
 
     assert_eq!(app.world().resource::<EditCount>().0, 0);
     let component = Kinds::type_path();
-    let index = app.world().resource::<DetailsIndex>();
-    let color = &index.fields[&(component.into(), "color".to_string())];
+    let color_entity = find_details_widget(app.world(), component, "color").unwrap();
+    let color = app
+        .world()
+        .get::<InspectorFieldWidget>(color_entity)
+        .unwrap();
     assert!(app
         .world()
         .get::<InspectorField>(color.text.unwrap())
@@ -497,10 +491,9 @@ fn shared_component_groups_keep_their_widgets_across_a_selection_change() {
     app.world_mut().entity_mut(first).insert(Wrapper::default());
     settle(&mut app);
     let subject = Subject::type_path();
-    let index = app.world().resource::<DetailsIndex>();
-    let group = index.group(subject).unwrap();
-    let input = index.widget(subject, "scale").unwrap();
-    assert!(index.group(Wrapper::type_path()).is_some());
+    let group = find_details_group(app.world(), subject).unwrap();
+    let input = find_details_widget(app.world(), subject, "scale").unwrap();
+    assert!(find_details_group(app.world(), Wrapper::type_path()).is_some());
 
     let second = app
         .world_mut()
@@ -514,10 +507,9 @@ fn shared_component_groups_keep_their_widgets_across_a_selection_change() {
         Some(InspectableEntity::new(second, InspectorSource::Local)),
     );
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert_eq!(index.group(subject), Some(group));
-    assert_eq!(index.widget(subject, "scale"), Some(input));
-    assert!(index.group(Wrapper::type_path()).is_none());
+    assert_eq!(find_details_group(app.world(), subject), Some(group));
+    assert_eq!(find_details_widget(app.world(), subject, "scale"), Some(input));
+    assert!(find_details_group(app.world(), Wrapper::type_path()).is_none());
     assert_eq!(
         app.world().get::<NumericValue>(input),
         Some(&NumericValue::F32(3.0))
@@ -560,36 +552,28 @@ fn a_kept_widget_edits_the_new_selection() {
 
 #[test]
 fn a_variant_that_differs_from_the_previous_selection_respawns_the_group() {
-    let (mut app, _) = widget_app();
-    let group = app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(Subject::type_path());
+    let mut app = test_app();
+    app.register_type::<Stage>();
+    inspect(&mut app, Stage::A(1.0));
+    let group = find_details_group(app.world(), Stage::type_path());
 
-    select_subject(
+    let other = app.world_mut().spawn(Stage::B(2.0)).id();
+    select(
         &mut app,
-        Subject {
-            mode: Mode::Running,
-            ..Default::default()
-        },
+        Some(InspectableEntity::new(other, InspectorSource::Local)),
     );
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert_ne!(index.group(Subject::type_path()), group);
-    let mode = index
-        .fields
-        .get(&(ComponentKey::from(Subject::type_path()), "mode".to_string()))
-        .unwrap();
-    assert_eq!(mode.value, variant(&["Idle", "Running"], 1));
+    assert_ne!(find_details_group(app.world(), Stage::type_path()), group);
+    assert_eq!(
+        card_field_value(&app, Stage::type_path(), ""),
+        Some(variant(&["A", "B"], 1))
+    );
 }
 
 #[test]
 fn a_collection_longer_than_in_the_previous_selection_respawns_the_group() {
     let (mut app, _) = widget_app();
-    let group = app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(Subject::type_path());
+    let group = find_details_group(app.world(), Subject::type_path());
     assert!(widget_at(&app, "values[1]").is_none());
 
     select_subject(
@@ -600,8 +584,7 @@ fn a_collection_longer_than_in_the_previous_selection_respawns_the_group() {
         },
     );
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert_ne!(index.group(Subject::type_path()), group);
+    assert_ne!(find_details_group(app.world(), Subject::type_path()), group);
     let item = widget_at(&app, "values[1]").unwrap();
     assert_eq!(
         app.world().get::<NumericValue>(item),
@@ -644,11 +627,7 @@ fn a_color_with_the_same_hex_code_as_the_previous_selection_is_shown_exactly() {
         &mut app,
         Some(InspectableEntity::new(first, InspectorSource::Local)),
     );
-    let picker = app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(Kinds::type_path(), "linear")
-        .unwrap();
+    let picker = find_details_widget(app.world(), Kinds::type_path(), "linear").unwrap();
 
     let second = app
         .world_mut()
@@ -663,9 +642,7 @@ fn a_color_with_the_same_hex_code_as_the_previous_selection_is_shown_exactly() {
     );
 
     assert_eq!(
-        app.world()
-            .resource::<DetailsIndex>()
-            .widget(Kinds::type_path(), "linear"),
+        find_details_widget(app.world(), Kinds::type_path(), "linear"),
         Some(picker)
     );
     assert_eq!(
@@ -691,10 +668,10 @@ fn shows_a_message_for_an_entity_without_components() {
         body_message(&mut app).as_deref(),
         Some("The selected entity has no components")
     );
-    let section = app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(crate::details_panel::entity_section::SECTION_KEY);
+    let section = find_details_group(
+        app.world(),
+        crate::details_panel::entity_section::SECTION_KEY,
+    );
     assert_eq!(body_children(&mut app).first().copied(), section);
 }
 
@@ -716,7 +693,7 @@ fn shows_a_message_when_the_selection_is_despawned() {
         body_message(&mut app).as_deref(),
         Some("The selected entity no longer exists")
     );
-    assert!(app.world().resource::<DetailsIndex>().is_empty());
+    assert_eq!(details_widget_count(app.world()), 0);
 }
 
 #[test]
@@ -730,16 +707,8 @@ fn keeps_unchanged_groups_when_components_change() {
         &mut app,
         Some(InspectableEntity::new(subject, InspectorSource::Local)),
     );
-    let group = app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(subject_id)
-        .unwrap();
-    let scale = app
-        .world()
-        .resource::<DetailsIndex>()
-        .widget(subject_id, "scale")
-        .unwrap();
+    let group = find_details_group(app.world(), subject_id).unwrap();
+    let scale = find_details_widget(app.world(), subject_id, "scale").unwrap();
 
     app.world_mut()
         .entity_mut(subject)
@@ -747,18 +716,19 @@ fn keeps_unchanged_groups_when_components_change() {
     refresh(&mut app);
 
     let holder_id = Holder::type_path();
-    let index = app.world().resource::<DetailsIndex>();
-    let holder = index.group(holder_id).unwrap();
-    assert_eq!(index.group(subject_id), Some(group));
-    assert_eq!(index.widget(subject_id, "scale"), Some(scale));
+    let holder = find_details_group(app.world(), holder_id).unwrap();
+    assert_eq!(find_details_group(app.world(), subject_id), Some(group));
+    assert_eq!(
+        find_details_widget(app.world(), subject_id, "scale"),
+        Some(scale)
+    );
     assert_eq!(component_groups(&mut app), alloc::vec![holder, group]);
 
     app.world_mut().entity_mut(subject).remove::<Holder>();
     refresh(&mut app);
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert_eq!(index.group(holder_id), None);
-    assert_eq!(index.group(subject_id), Some(group));
+    assert_eq!(find_details_group(app.world(), holder_id), None);
+    assert_eq!(find_details_group(app.world(), subject_id), Some(group));
     assert!(app.world().get_entity(holder).is_err());
     assert_eq!(component_groups(&mut app), alloc::vec![group]);
 }
@@ -821,11 +791,7 @@ fn respawns_the_group_when_an_edited_map_key_is_removed() {
         ),
     );
     let component = Lookup::type_path();
-    let group = app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(component)
-        .unwrap();
+    let group = find_details_group(app.world(), component).unwrap();
     let input = field_widget(&mut app, "0[\"a\"]");
 
     app.world_mut()
@@ -838,8 +804,7 @@ fn respawns_the_group_when_an_edited_map_key_is_removed() {
     let lookup = &app.world().get::<Lookup>(entity).unwrap().0;
     assert_eq!(lookup.get("a"), None);
     assert_eq!(lookup.get("b"), Some(&2.0));
-    let index = app.world().resource::<DetailsIndex>();
-    assert_ne!(index.group(component), Some(group));
-    assert_eq!(index.widget(component, "0[\"a\"]"), None);
-    assert!(index.widget(component, "0[\"b\"]").is_some());
+    assert_ne!(find_details_group(app.world(), component), Some(group));
+    assert_eq!(find_details_widget(app.world(), component, "0[\"a\"]"), None);
+    assert!(find_details_widget(app.world(), component, "0[\"b\"]").is_some());
 }

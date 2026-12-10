@@ -137,18 +137,8 @@ fn configures_number_inputs_from_annotations() {
     assert!(!has_text(world, jump, "m/s"));
     assert!(row_labels(&app).contains(&"Jump Height".to_string()));
     assert!(matches!(
-        world
-            .resource::<DetailsIndex>()
-            .fields
-            .iter()
-            .find(|((_, path), _)| path == "grounded"),
-        Some((
-            _,
-            FieldWidget {
-                value: FieldValue::Label(_),
-                ..
-            }
-        ))
+        card_field_value(&app, Annotated::type_path(), "grounded"),
+        Some(FieldValue::Label(_))
     ));
 }
 

@@ -18,18 +18,19 @@ fn keeps_opaque_captions_stable() {
     app.update();
 
     fn captions(app: &App) -> Vec<(String, String)> {
-        let index = app.world().resource::<DetailsIndex>();
-        let mut rows: Vec<(String, String)> = index
-            .fields
-            .iter()
-            .filter(|(_, widget)| matches!(widget.value, FieldValue::Label(_)))
-            .map(|(key, widget)| {
-                let text = app
-                    .world()
-                    .get::<Text>(widget.entity)
-                    .map(|text| text.0.clone())
-                    .unwrap_or_default();
-                (key.1.clone(), text)
+        let mut rows: Vec<(String, String)> = app
+            .world()
+            .iter_entities()
+            .filter_map(|entity_ref| {
+                let widget = entity_ref.get::<InspectorFieldWidget>()?;
+                let value = card_field_value(app, &widget.component.0, &widget.path)?;
+                matches!(value, FieldValue::Label(_)).then(|| {
+                    let text = entity_ref
+                        .get::<Text>()
+                        .map(|text| text.0.clone())
+                        .unwrap_or_default();
+                    (widget.path.clone(), text)
+                })
             })
             .collect();
         rows.sort();
@@ -61,12 +62,14 @@ fn wraps_long_value_captions() {
         Some(InspectableEntity::new(subject, InspectorSource::Local));
     app.update();
 
-    let index = app.world().resource::<DetailsIndex>();
-    let captions: Vec<Entity> = index
-        .fields
-        .values()
-        .filter(|widget| matches!(widget.value, FieldValue::Label(_)))
-        .map(|widget| widget.entity)
+    let captions: Vec<Entity> = app
+        .world()
+        .iter_entities()
+        .filter_map(|entity_ref| {
+            let widget = entity_ref.get::<InspectorFieldWidget>()?;
+            let value = card_field_value(&app, &widget.component.0, &widget.path)?;
+            matches!(value, FieldValue::Label(_)).then_some(entity_ref.id())
+        })
         .collect();
     assert!(!captions.is_empty());
     for caption in captions {

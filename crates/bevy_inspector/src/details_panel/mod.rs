@@ -13,7 +13,8 @@ mod walk;
 mod tests;
 
 pub use annotations::FieldAnnotations;
-pub use sync::sync_details_panel;
+pub(crate) use sync::{details_panel_sync_systems, DetailsItem, DetailsItemKind};
+pub use sync::DetailsPanelSyncSystems;
 pub(crate) use tick_log::{record_tick_time, TickLog};
 pub use walk::field_entries;
 
@@ -56,6 +57,7 @@ use bevy_platform::{
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_scene::{bsn, Scene};
 use bevy_ui::{
+    diff::{DiffData, DiffSlot},
     percent, px, AlignItems, Display, FlexDirection, Node, Overflow, PositionType, UiRect,
 };
 use bevy_ui_widgets::{ControlOrientation, NumericRange, NumericValue, ScrollArea, ValueChange};
@@ -90,6 +92,12 @@ const CARD_PADDING: f32 = 6.0;
 #[derive(Component, Debug, Default, Clone, Copy, Reflect)]
 #[reflect(Component, Debug, Default, Clone)]
 pub struct InspectorDetailsBody;
+
+/// Anchor slot inside [`InspectorDetailsBody`] where diff-managed component groups are spliced.
+#[derive(Component, Debug, Default, Clone, Copy, Reflect)]
+#[reflect(Component, Debug, Default, Clone)]
+#[require(DiffSlot)]
+pub struct DetailsSlot;
 
 /// Marker for the body of a component group, which holds the field rows of that component.
 #[derive(Component, Debug, Default, Clone, Copy, Reflect)]
@@ -294,14 +302,13 @@ impl FieldEntry {
     }
 }
 
-/// The widgets rendering one field, the row that marks an app write to it, and the value they
-/// were last given.
-#[derive(Debug, Clone)]
-struct FieldWidget {
-    entity: Entity,
-    text: Option<Entity>,
-    row: Option<Entity>,
-    value: FieldValue,
+/// Metadata stored directly on each spawned field widget entity in the details panel.
+#[derive(Component, Debug, Clone)]
+pub(crate) struct InspectorFieldWidget {
+    pub(crate) component: ComponentKey,
+    pub(crate) path: String,
+    pub(crate) text: Option<Entity>,
+    pub(crate) row: Option<Entity>,
 }
 
 /// A component of the inspected entity, with its fields flattened into rows.
@@ -313,18 +320,6 @@ pub(crate) struct ComponentDetails {
     pub(crate) memory: String,
     pub(crate) fields: Vec<FieldEntry>,
     pub(crate) ticks: Option<ComponentTicks>,
-}
-
-/// The group spawned for one component, whether its fields were spawned, the rows they were
-/// spawned for, and the rows currently marked as written by the app.
-#[derive(Debug, Clone)]
-struct GroupWidget {
-    entity: Entity,
-    expanded: bool,
-    layout: Vec<RowLayout>,
-    header: Option<Entity>,
-    ticks: Option<Entity>,
-    marked: HashSet<Entity>,
 }
 
 /// The parts of a field row that decide which widgets it is spawned with.
@@ -351,21 +346,11 @@ impl RowLayout {
             unit_enum: entry.unit_enum,
         }
     }
-
-    fn matches(&self, entry: &FieldEntry) -> bool {
-        self.path == entry.path
-            && self.label == entry.label
-            && self.depth == entry.depth
-            && self.kind == entry.value.kind()
-            && self.limit == entry.limit
-            && self.annotations == entry.annotations
-            && self.unit_enum == entry.unit_enum
-    }
 }
 
 /// Why the details panel shows a message instead of component groups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EmptyState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum EmptyState {
     NoSelection,
     Despawned,
     NoComponents,
@@ -381,41 +366,46 @@ impl EmptyState {
     }
 }
 
-/// Maps the components and fields shown by the details panel to the widgets displaying them.
+/// Internal tracking state for the details panel synchronization pass.
 #[derive(Resource, Debug, Default)]
-pub struct DetailsIndex {
-    fields: HashMap<(ComponentKey, String), FieldWidget>,
-    groups: HashMap<ComponentKey, GroupWidget>,
-    body: Option<Entity>,
-    selection: Option<InspectableEntity>,
-    empty: Option<EmptyState>,
-    changed: HashMap<ComponentKey, Tick>,
-    inspector_writes: HashMap<(Entity, ComponentKey), Tick>,
+pub(crate) struct DetailsSyncState {
+    pub(crate) selection: Option<InspectableEntity>,
+    pub(crate) body: Option<Entity>,
+    pub(crate) changed: HashMap<ComponentKey, Tick>,
+    pub(crate) inspector_writes: HashMap<(Entity, ComponentKey), Tick>,
+    pub(crate) written: HashSet<ComponentKey>,
+    pub(crate) focused_reset: Option<ComponentKey>,
+    pub(crate) revert_revisions: HashMap<ComponentKey, u64>,
 }
 
-impl DetailsIndex {
-    /// The widget displaying the field at `path` of the component with the type path
-    /// `component`, if one exists.
-    pub fn widget(&self, component: &str, path: &str) -> Option<Entity> {
-        self.fields
-            .get(&(ComponentKey::from(component), path.to_string()))
-            .map(|widget| widget.entity)
-    }
+/// Finds the widget entity displaying the field at `path` of the component with type path
+/// `component`, if one is currently spawned.
+pub fn find_details_widget(world: &World, component: &str, path: &str) -> Option<Entity> {
+    world.iter_entities().find_map(|entity_ref| {
+        let widget = entity_ref.get::<InspectorFieldWidget>()?;
+        (&*widget.component.0 == component && widget.path == path).then_some(entity_ref.id())
+    })
+}
 
-    /// The group entity of the component with the type path `component`, if one is shown.
-    pub(crate) fn group(&self, component: &str) -> Option<Entity> {
-        self.groups.get(component).map(|group| group.entity)
-    }
+/// Finds the component group card entity for `component`, if one is currently spawned.
+pub(crate) fn find_details_group(world: &World, component: &str) -> Option<Entity> {
+    world.iter_entities().find_map(|entity_ref| {
+        let data = entity_ref.get::<DiffData<DetailsItem>>()?;
+        match &data.kind {
+            DetailsItemKind::Component(card) if &*card.details.key.0 == component => {
+                Some(entity_ref.id())
+            }
+            _ => None,
+        }
+    })
+}
 
-    /// The number of fields currently tracked.
-    pub fn len(&self) -> usize {
-        self.fields.len()
-    }
-
-    /// Whether no fields are currently tracked.
-    pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
-    }
+#[cfg(test)]
+pub(crate) fn details_widget_count(world: &World) -> usize {
+    world
+        .iter_entities()
+        .filter(|entity_ref| entity_ref.contains::<InspectorFieldWidget>())
+        .count()
 }
 
 /// Which components have their field lists collapsed.
@@ -502,6 +492,9 @@ pub fn details_body() -> impl Scene {
                 overflow: Overflow::scroll_y(),
             }
             ScrollArea
+            Children [
+                DetailsSlot
+            ]
             --
             @FeathersScrollbar {
                 @target: #inner,

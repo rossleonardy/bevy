@@ -1,7 +1,8 @@
 use super::*;
 use crate::details_panel::{
     entity_section::SECTION_KEY,
-    ticks::{header_marked, marked_paths, name_color},
+    rows::descendant_with,
+    ticks::{header_marked, marked_paths, name_color, InspectorDetailsTicks},
 };
 use bevy_app::Update;
 use bevy_camera::visibility::Visibility;
@@ -11,8 +12,9 @@ use bevy_time::TimeUpdateStrategy;
 
 fn ticks_shown(app: &App, component: &str) -> Option<String> {
     let world = app.world();
-    let group = world.resource::<DetailsIndex>().groups.get(component)?;
-    Some(world.get::<Text>(group.ticks?)?.0.clone())
+    let group = find_details_group(world, component)?;
+    let ticks = descendant_with::<InspectorDetailsTicks>(world, group)?;
+    Some(world.get::<Text>(ticks)?.0.clone())
 }
 
 fn ages_shown(app: &App, component: &str) -> Option<String> {
@@ -311,11 +313,7 @@ fn the_entity_section_has_no_ticks_or_marks() {
     let (mut app, _) = motion_app();
     settle(&mut app);
 
-    assert!(app
-        .world()
-        .resource::<DetailsIndex>()
-        .group(SECTION_KEY)
-        .is_some());
+    assert!(find_details_group(app.world(), SECTION_KEY).is_some());
     assert_eq!(ticks_shown(&app, SECTION_KEY), None);
     assert!(!marked(&app, SECTION_KEY));
 }
@@ -503,11 +501,11 @@ fn the_entity_section_shows_how_long_ago_the_entity_was_spawned() {
     run(&mut app, 3);
 
     let spawn_tick = app.world().entity(entity).spawn_tick().get();
-    let index = app.world().resource::<DetailsIndex>();
-    let widget = &index.fields[&(SECTION_KEY.into(), "spawn_tick".to_string())];
+    let widget = find_details_widget(app.world(), SECTION_KEY, "spawn_tick").unwrap();
+    let value = card_field_value(&app, SECTION_KEY, "spawn_tick").unwrap();
     let expected = format!("{spawn_tick} (4 frames ago)");
-    assert_eq!(displayed(&widget.value), expected);
-    assert!(has_text(app.world(), widget.entity, &expected));
+    assert_eq!(displayed(&value), expected);
+    assert!(has_text(app.world(), widget, &expected));
 }
 
 #[cfg(feature = "remote")]
@@ -546,8 +544,7 @@ fn a_remote_selection_shows_no_ticks() {
     write(&mut app, "renamed");
     refresh(&mut app);
 
-    let index = app.world().resource::<DetailsIndex>();
-    assert!(index.group(Name::type_path()).is_some());
+    assert!(find_details_group(app.world(), Name::type_path()).is_some());
     assert_eq!(ticks_shown(&app, Name::type_path()), None);
     assert!(!marked(&app, Name::type_path()));
 }
