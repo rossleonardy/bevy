@@ -1,8 +1,13 @@
 //! Demonstrates a data-driven list widget with a live ELO leaderboard.
 
+use core::cmp::Ordering;
+
 use bevy::{
     prelude::*,
-    ui::diff::{apply_diff, run_diff, DiffData, DiffItem, DiffOp, DiffOutput, DiffPlan, DiffSlot},
+    ui::diff::{
+        apply_diff, filter_with_res, from_resource, run_diff, sort_with_res, DiffData, DiffFilter,
+        DiffItem, DiffOp, DiffOutput, DiffPlan, DiffSlot, DiffSort,
+    },
 };
 
 const YEAR_SECONDS: f32 = 1.0;
@@ -19,8 +24,8 @@ fn main() {
         .add_systems(
             Update,
             from_resource(|lb: &Leaderboard| lb.players.clone())
-                .pipe(filter_players)
-                .pipe(sort_players)
+                .pipe(filter_with_res::<Leaderboard, _>())
+                .pipe(sort_with_res::<Leaderboard, _>())
                 .pipe(run_diff)
                 .pipe(inspect_diff)
                 .pipe(apply_diff::<LeaderboardSlot, _, _, _>(player_row))
@@ -151,32 +156,24 @@ fn advance_year(time: Res<Time>, mut lb: ResMut<Leaderboard>) {
     }
 }
 
-fn filter_players(In(mut list): In<Vec<Player>>, lb: Res<Leaderboard>) -> Vec<Player> {
-    list.retain(|p| match lb.filter {
-        FilterBy::All => true,
-        FilterBy::Under30 => p.age < 30,
-        FilterBy::HighElo => p.elo >= 1400,
-    });
-    list
-}
-
-fn sort_players(In(mut list): In<Vec<Player>>, lb: Res<Leaderboard>) -> Vec<Player> {
-    match lb.sort {
-        SortBy::Elo => list.sort_by(|a, b| b.elo.cmp(&a.elo).then(a.id.cmp(&b.id))),
-        SortBy::Age => list.sort_by(|a, b| a.age.cmp(&b.age).then(a.id.cmp(&b.id))),
-        SortBy::Id => list.sort_by_key(|a| a.id),
+impl DiffFilter<Player> for Leaderboard {
+    fn matches(&self, player: &Player) -> bool {
+        match self.filter {
+            FilterBy::All => true,
+            FilterBy::Under30 => player.age < 30,
+            FilterBy::HighElo => player.elo >= 1400,
+        }
     }
-    list
 }
 
-fn from_resource<R, T>(
-    mut extract: impl FnMut(&R) -> Vec<T> + Send + Sync + 'static,
-) -> impl System<In = (), Out = Vec<T>>
-where
-    R: Resource,
-    T: 'static,
-{
-    IntoSystem::into_system(move |res: Res<R>| extract(&res))
+impl DiffSort<Player> for Leaderboard {
+    fn compare(&self, a: &Player, b: &Player) -> Ordering {
+        match self.sort {
+            SortBy::Elo => b.elo.cmp(&a.elo).then(a.id.cmp(&b.id)),
+            SortBy::Age => a.age.cmp(&b.age).then(a.id.cmp(&b.id)),
+            SortBy::Id => a.id.cmp(&b.id),
+        }
+    }
 }
 
 #[derive(Component, Default, Clone)]

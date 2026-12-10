@@ -5,6 +5,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use core::ops::Range;
 
 use bevy_app::{Propagate, PropagateOver};
 use bevy_ecs::{
@@ -30,7 +31,7 @@ use bevy_feathers::{
     theme::{SurfaceLevel, ThemeContext, ThemeTextColor, ThemeToken},
     tokens,
 };
-use bevy_fuzzy::FuzzyPattern;
+use bevy_fuzzy::{FuzzyPattern, RankedMatch};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_scene::{bsn, bsn_list, on, Scene};
 use bevy_text::{
@@ -38,7 +39,10 @@ use bevy_text::{
     TextEditChange, TextFont, TextLayout,
 };
 use bevy_ui::{
-    diff::{apply_diff, run_diff, DiffData, DiffItem, DiffSlot},
+    diff::{
+        apply_diff, count_into_component, run_diff, window, DiffCount, DiffData, DiffItem,
+        DiffRange, DiffSlot,
+    },
     px,
     widget::Text,
     AlignItems, Display, Node, UiRect,
@@ -67,6 +71,12 @@ impl Default for InspectorResourceList {
         Self {
             max_rows: MAX_RESOURCE_ROWS,
         }
+    }
+}
+
+impl DiffRange for InspectorResourceList {
+    fn range(&self, len: usize) -> Range<usize> {
+        0..self.max_rows.min(len)
     }
 }
 
@@ -100,7 +110,20 @@ pub type InspectorResourceRow = DiffData<ResourceRowData>;
 /// The final row of a resource list, counting the resources beyond its row limit.
 #[derive(Component, Debug, Default, Clone, Copy, Reflect)]
 #[reflect(Component, Debug, Default, Clone)]
-pub struct InspectorResourceOverflow;
+pub struct InspectorResourceOverflow {
+    /// Total matched resources before capping to `max_rows`.
+    pub total: usize,
+}
+
+impl DiffCount for InspectorResourceOverflow {
+    fn count(&self) -> usize {
+        self.total
+    }
+
+    fn set_count(&mut self, count: usize) {
+        self.total = count;
+    }
+}
 
 /// Marker for the text input holding the resource list filter query.
 #[derive(Component, Debug, Default, Clone, Copy, Reflect)]
@@ -247,10 +270,13 @@ pub(crate) fn resource_list_sync_systems() -> ScheduleConfigs<ScheduleSystem> {
         resource_list_visible.pipe(sync_when_shown::<InspectorResourceList>),
         refresh_resource_catalog.run_if(resource_list_visible),
         (
-            rank_and_cap_resources
-                .pipe(update_overflow_footer)
+            rank_resources
+                .pipe(count_into_component::<InspectorResourceOverflow, _>())
+                .pipe(window::<InspectorResourceList, _>())
+                .pipe(build_resource_rows)
                 .pipe(run_diff)
                 .pipe(apply_diff::<ResourceListSlot, _, _, _>(resource_row)),
+            sync_overflow_footer,
             sync_resource_row_labels,
         )
             .chain()
@@ -348,26 +374,23 @@ fn refresh_resource_catalog(world: &mut World) {
     catalog.initialized = true;
 }
 
-fn rank_and_cap_resources(
+fn rank_resources(
     catalog: Res<ResourceCatalog>,
     filter: Option<Res<ResourceListFilter>>,
-    lists: Query<&InspectorResourceList>,
-) -> (Vec<ResourceRowData>, usize) {
-    let max_rows = lists
-        .iter()
-        .next()
-        .map(|list| list.max_rows)
-        .unwrap_or(MAX_RESOURCE_ROWS);
+) -> Vec<RankedMatch> {
     let query = filter
         .as_deref()
         .map(|filter| filter.0.trim())
         .unwrap_or_default();
+    FuzzyPattern::new(query).rank(&catalog.entries, |entry| entry.name.as_str())
+}
 
-    let ranked = FuzzyPattern::new(query).rank(&catalog.entries, |entry| entry.name.as_str());
-    let hidden = ranked.len().saturating_sub(max_rows);
-    let items: Vec<ResourceRowData> = ranked
+fn build_resource_rows(
+    In(ranked): In<Vec<RankedMatch>>,
+    catalog: Res<ResourceCatalog>,
+) -> Vec<ResourceRowData> {
+    ranked
         .into_iter()
-        .take(max_rows)
         .map(|ranked| {
             let entry = &catalog.entries[ranked.index];
             ResourceRowData {
@@ -379,16 +402,20 @@ fn rank_and_cap_resources(
                 reflected: !entry.unreflected,
             }
         })
-        .collect();
-
-    (items, hidden)
+        .collect()
 }
 
-fn update_overflow_footer(
-    In((items, hidden)): In<(Vec<ResourceRowData>, usize)>,
-    mut overflow: Query<(&mut Text, &mut Node), With<InspectorResourceOverflow>>,
-) -> Vec<ResourceRowData> {
-    for (mut text, mut node) in &mut overflow {
+fn sync_overflow_footer(
+    lists: Query<&InspectorResourceList>,
+    mut overflow: Query<(&InspectorResourceOverflow, &mut Text, &mut Node)>,
+) {
+    let max_rows = lists
+        .iter()
+        .next()
+        .map(|list| list.max_rows)
+        .unwrap_or(MAX_RESOURCE_ROWS);
+    for (overflow, mut text, mut node) in &mut overflow {
+        let hidden = overflow.total.saturating_sub(max_rows);
         if hidden == 0 {
             if node.display != Display::None {
                 node.display = Display::None;
@@ -403,8 +430,6 @@ fn update_overflow_footer(
             }
         }
     }
-
-    items
 }
 
 fn sync_resource_row_labels(world: &mut World) {

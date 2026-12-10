@@ -1,0 +1,708 @@
+use alloc::vec::Vec;
+use bevy_derive::{Deref, DerefMut};
+use bevy_ecs::{
+    component::Mutable,
+    prelude::*,
+    query::{QueryFilter, QueryItem, ReadOnlyQueryData},
+};
+use core::{cmp::Ordering, ops::Range};
+
+use super::DiffItem;
+
+// --- Traits ---
+
+pub trait DiffFilter<T> {
+    fn matches(&self, item: &T) -> bool;
+}
+
+pub trait DiffSort<T> {
+    fn compare(&self, a: &T, b: &T) -> Ordering;
+}
+
+pub trait DiffRange {
+    fn range(&self, len: usize) -> Range<usize>;
+}
+
+pub trait DiffCount {
+    fn count(&self) -> usize;
+    fn set_count(&mut self, count: usize);
+}
+
+pub trait DiffExpanded<T> {
+    fn is_expanded(&self, item: &T) -> bool;
+}
+
+// --- Data Wrappers ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Deref, DerefMut)]
+pub struct Indexed<T> {
+    pub index: usize,
+    #[deref]
+    pub item: T,
+}
+
+impl<T: DiffItem> DiffItem for Indexed<T> {
+    type Id = T::Id;
+
+    fn id(&self) -> &Self::Id {
+        self.item.id()
+    }
+
+    fn content_eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.item.content_eq(&other.item)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeItem<T> {
+    pub data: T,
+    pub children: Vec<TreeItem<T>>,
+    pub expanded: bool,
+}
+
+impl<T> TreeItem<T> {
+    pub fn new(data: T, children: Vec<TreeItem<T>>) -> Self {
+        Self {
+            data,
+            children,
+            expanded: true,
+        }
+    }
+
+    pub fn leaf(data: T) -> Self {
+        Self {
+            data,
+            children: Vec::new(),
+            expanded: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deref, DerefMut)]
+pub struct FlatTreeItem<T> {
+    #[deref]
+    pub data: T,
+    pub depth: usize,
+    pub has_children: bool,
+    pub expanded: bool,
+}
+
+impl<T: DiffItem> DiffItem for FlatTreeItem<T> {
+    type Id = T::Id;
+
+    fn id(&self) -> &Self::Id {
+        self.data.id()
+    }
+
+    fn content_eq(&self, other: &Self) -> bool {
+        self.depth == other.depth
+            && self.has_children == other.has_children
+            && self.expanded == other.expanded
+            && self.data.content_eq(&other.data)
+    }
+}
+
+// --- Sourcing ---
+
+pub fn from_resource<R, T>(
+    mut extract: impl FnMut(&R) -> Vec<T> + Send + Sync + 'static,
+) -> impl System<In = (), Out = Vec<T>>
+where
+    R: Resource,
+    T: 'static,
+{
+    IntoSystem::into_system(move |res: Res<R>| extract(&res))
+}
+
+pub fn from_query<D, T>(
+    mut extract: impl FnMut(QueryItem<'_, '_, D>) -> T + Send + Sync + 'static,
+) -> impl System<In = (), Out = Vec<T>>
+where
+    D: ReadOnlyQueryData + 'static,
+    T: 'static,
+{
+    IntoSystem::into_system(move |query: Query<D>| {
+        query.iter().map(&mut extract).collect::<Vec<_>>()
+    })
+}
+
+pub fn from_query_filtered<D, F, T>(
+    mut extract: impl FnMut(QueryItem<'_, '_, D>) -> T + Send + Sync + 'static,
+) -> impl System<In = (), Out = Vec<T>>
+where
+    D: ReadOnlyQueryData + 'static,
+    F: QueryFilter + 'static,
+    T: 'static,
+{
+    IntoSystem::into_system(move |query: Query<D, F>| {
+        query.iter().map(&mut extract).collect::<Vec<_>>()
+    })
+}
+
+// --- Filters & Ordering ---
+
+pub fn filter<T>(
+    mut predicate: impl FnMut(&T) -> bool + Send + Sync + 'static,
+) -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>| {
+        list.retain(|item| predicate(item));
+        list
+    })
+}
+
+pub fn filter_with_res<R, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    R: Resource + DiffFilter<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>, res: Res<R>| {
+        list.retain(|item| res.matches(item));
+        list
+    })
+}
+
+pub fn reject<T>(
+    mut predicate: impl FnMut(&T) -> bool + Send + Sync + 'static,
+) -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>| {
+        list.retain(|item| !predicate(item));
+        list
+    })
+}
+
+pub fn reject_with_res<R, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    R: Resource + DiffFilter<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>, res: Res<R>| {
+        list.retain(|item| !res.matches(item));
+        list
+    })
+}
+
+pub fn sort<T>(
+    mut cmp: impl FnMut(&T, &T) -> Ordering + Send + Sync + 'static,
+) -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>| {
+        list.sort_by(|a, b| cmp(a, b));
+        list
+    })
+}
+
+pub fn sort_by_key<T, K>(
+    mut key: impl FnMut(&T) -> K + Send + Sync + 'static,
+) -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    T: 'static,
+    K: Ord,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>| {
+        list.sort_by_key(|item| key(item));
+        list
+    })
+}
+
+pub fn sort_with_res<R, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    R: Resource + DiffSort<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut list): In<Vec<T>>, res: Res<R>| {
+        list.sort_by(|a, b| res.compare(a, b));
+        list
+    })
+}
+
+// --- Slicing ---
+
+fn apply_clamped_range<T>(mut list: Vec<T>, range: Range<usize>) -> Vec<T> {
+    let len = list.len();
+    let start = range.start.min(len);
+    let end = range.end.clamp(start, len);
+    list.truncate(end);
+    if start > 0 {
+        list.drain(..start);
+    }
+    list
+}
+
+pub fn slice<R, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    R: Resource + DiffRange,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(list): In<Vec<T>>, res: Res<R>| {
+        let range = res.range(list.len());
+        apply_clamped_range(list, range)
+    })
+}
+
+pub fn window<C, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    C: Component + DiffRange,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(list): In<Vec<T>>, query: Query<&C>| {
+        let Some(win) = query.iter().next() else {
+            return list;
+        };
+        let range = win.range(list.len());
+        apply_clamped_range(list, range)
+    })
+}
+
+// --- Transformation ---
+
+pub fn map<T, U>(
+    mut f: impl FnMut(T) -> U + Send + Sync + 'static,
+) -> impl System<In = In<Vec<T>>, Out = Vec<U>>
+where
+    T: 'static,
+    U: 'static,
+{
+    IntoSystem::into_system(move |In(list): In<Vec<T>>| {
+        list.into_iter().map(&mut f).collect::<Vec<_>>()
+    })
+}
+
+pub fn flat_map<T, U, I>(
+    mut f: impl FnMut(T) -> I + Send + Sync + 'static,
+) -> impl System<In = In<Vec<T>>, Out = Vec<U>>
+where
+    T: 'static,
+    U: 'static,
+    I: IntoIterator<Item = U>,
+{
+    IntoSystem::into_system(move |In(list): In<Vec<T>>| {
+        list.into_iter().flat_map(&mut f).collect::<Vec<_>>()
+    })
+}
+
+pub fn with_index<T>() -> impl System<In = In<Vec<T>>, Out = Vec<Indexed<T>>>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(list): In<Vec<T>>| {
+        list.into_iter()
+            .enumerate()
+            .map(|(index, item)| Indexed { index, item })
+            .collect::<Vec<_>>()
+    })
+}
+
+// --- Side Channel ---
+
+pub fn count_into_res<R, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    R: Resource<Mutability = Mutable> + DiffCount,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(list): In<Vec<T>>, mut target: ResMut<R>| {
+        let len = list.len();
+        if target.count() != len {
+            target.set_count(len);
+        }
+        list
+    })
+}
+
+pub fn count_into_component<C, T>() -> impl System<In = In<Vec<T>>, Out = Vec<T>>
+where
+    C: Component<Mutability = Mutable> + DiffCount,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(list): In<Vec<T>>, mut query: Query<&mut C>| {
+        let len = list.len();
+        for mut target in &mut query {
+            if target.count() != len {
+                target.set_count(len);
+            }
+        }
+        list
+    })
+}
+
+pub fn inspect<T>(
+    mut f: impl FnMut(&T) + Send + Sync + 'static,
+) -> impl System<In = In<T>, Out = T>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(value): In<T>| {
+        f(&value);
+        value
+    })
+}
+
+// --- Tree Operators ---
+
+fn sort_items_recursive<T>(
+    items: &mut [TreeItem<T>],
+    cmp: &mut impl FnMut(&T, &T) -> Ordering,
+) {
+    items.sort_by(|a, b| cmp(&a.data, &b.data));
+    for item in items {
+        sort_items_recursive(&mut item.children, cmp);
+    }
+}
+
+pub fn sort_siblings<T>(
+    mut cmp: impl FnMut(&T, &T) -> Ordering + Send + Sync + 'static,
+) -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>| {
+        sort_items_recursive(&mut items, &mut cmp);
+        items
+    })
+}
+
+pub fn sort_siblings_with_res<R, T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+where
+    R: Resource + DiffSort<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>, res: Res<R>| {
+        sort_items_recursive(&mut items, &mut |a, b| res.compare(a, b));
+        items
+    })
+}
+
+fn filter_items_recursive<T>(
+    items: &mut Vec<TreeItem<T>>,
+    predicate: &mut impl FnMut(&T) -> bool,
+) {
+    items.retain_mut(|item| {
+        filter_items_recursive(&mut item.children, predicate);
+        predicate(&item.data) || !item.children.is_empty()
+    });
+}
+
+pub fn filter_tree<T>(
+    mut predicate: impl FnMut(&T) -> bool + Send + Sync + 'static,
+) -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>| {
+        filter_items_recursive(&mut items, &mut predicate);
+        items
+    })
+}
+
+pub fn filter_tree_with_res<R, T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+where
+    R: Resource + DiffFilter<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>, res: Res<R>| {
+        filter_items_recursive(&mut items, &mut |item| res.matches(item));
+        items
+    })
+}
+
+fn apply_expanded_recursive<T>(
+    items: &mut [TreeItem<T>],
+    is_expanded: &mut impl FnMut(&T) -> bool,
+) {
+    for item in items {
+        item.expanded = is_expanded(&item.data);
+        apply_expanded_recursive(&mut item.children, is_expanded);
+    }
+}
+
+pub fn expand_collapse<R, T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<TreeItem<T>>>
+where
+    R: Resource + DiffExpanded<T>,
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(mut items): In<Vec<TreeItem<T>>>, res: Res<R>| {
+        apply_expanded_recursive(&mut items, &mut |item| res.is_expanded(item));
+        items
+    })
+}
+
+fn flatten_recursive<T>(items: Vec<TreeItem<T>>, depth: usize, out: &mut Vec<FlatTreeItem<T>>) {
+    for item in items {
+        let has_children = !item.children.is_empty();
+        let expanded = item.expanded;
+        out.push(FlatTreeItem {
+            data: item.data,
+            depth,
+            has_children,
+            expanded,
+        });
+        if expanded && has_children {
+            flatten_recursive(item.children, depth + 1, out);
+        }
+    }
+}
+
+pub fn flatten_tree<T>() -> impl System<In = In<Vec<TreeItem<T>>>, Out = Vec<FlatTreeItem<T>>>
+where
+    T: 'static,
+{
+    IntoSystem::into_system(move |In(items): In<Vec<TreeItem<T>>>| {
+        let mut out = Vec::new();
+        flatten_recursive(items, 0, &mut out);
+        out
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{string::String, vec};
+    use bevy_app::{App, Update};
+
+    #[derive(Component)]
+    struct Score(u32);
+
+    #[derive(Component)]
+    struct Active;
+
+    #[derive(Resource, Default)]
+    struct MinScore(u32);
+
+    impl DiffFilter<u32> for MinScore {
+        fn matches(&self, item: &u32) -> bool {
+            *item >= self.0
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct Descending(bool);
+
+    impl DiffSort<u32> for Descending {
+        fn compare(&self, a: &u32, b: &u32) -> Ordering {
+            if self.0 {
+                b.cmp(a)
+            } else {
+                a.cmp(b)
+            }
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct PageSlice(Range<usize>);
+
+    impl DiffRange for PageSlice {
+        fn range(&self, _len: usize) -> Range<usize> {
+            self.0.clone()
+        }
+    }
+
+    #[derive(Component)]
+    struct MaxWindow(usize);
+
+    impl DiffRange for MaxWindow {
+        fn range(&self, len: usize) -> Range<usize> {
+            0..self.0.min(len)
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct TotalCount(usize);
+
+    impl DiffCount for TotalCount {
+        fn count(&self) -> usize {
+            self.0
+        }
+        fn set_count(&mut self, count: usize) {
+            self.0 = count;
+        }
+    }
+
+    #[derive(Component, Default)]
+    struct ShownCount(usize);
+
+    impl DiffCount for ShownCount {
+        fn count(&self) -> usize {
+            self.0
+        }
+        fn set_count(&mut self, count: usize) {
+            self.0 = count;
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct Captured(Vec<Indexed<u32>>);
+
+    #[test]
+    fn query_filter_sort_slice_window_count_and_index_pipeline() {
+        let mut app = App::new();
+        app.insert_resource(MinScore(20))
+            .insert_resource(Descending(true))
+            .insert_resource(PageSlice(1..10))
+            .init_resource::<TotalCount>()
+            .init_resource::<Captured>()
+            .add_systems(
+                Update,
+                from_query_filtered::<&Score, With<Active>, _>(|s| s.0)
+                    .pipe(filter_with_res::<MinScore, _>())
+                    .pipe(reject(|&v| v == 50))
+                    .pipe(sort_with_res::<Descending, _>())
+                    .pipe(count_into_res::<TotalCount, _>())
+                    .pipe(slice::<PageSlice, _>())
+                    .pipe(window::<MaxWindow, _>())
+                    .pipe(count_into_component::<ShownCount, _>())
+                    .pipe(with_index())
+                    .pipe(inspect(|items: &Vec<Indexed<u32>>| {
+                        assert!(items.len() <= 2);
+                    }))
+                    .pipe(|In(items): In<Vec<Indexed<u32>>>, mut cap: ResMut<Captured>| {
+                        cap.0 = items;
+                    }),
+            );
+
+        for (score, active) in [
+            (10, true),
+            (20, true),
+            (30, true),
+            (40, true),
+            (50, true),
+            (60, true),
+            (70, false),
+        ] {
+            if active {
+                app.world_mut().spawn((Score(score), Active));
+            } else {
+                app.world_mut().spawn(Score(score));
+            }
+        }
+        let win = app.world_mut().spawn((MaxWindow(2), ShownCount(0))).id();
+
+        app.update();
+
+        // Active >= 20, rejecting 50 => [60, 40, 30, 20] (total 4)
+        assert_eq!(app.world().resource::<TotalCount>().0, 4);
+        // slice(1..10) => [40, 30, 20]; window(2) => [40, 30]
+        assert_eq!(app.world().get::<ShownCount>(win).unwrap().0, 2);
+        assert_eq!(
+            app.world().resource::<Captured>().0,
+            vec![
+                Indexed { index: 0, item: 40 },
+                Indexed { index: 1, item: 30 },
+            ]
+        );
+    }
+
+    #[derive(Resource, Default)]
+    struct TreeFilter(String);
+
+    impl DiffFilter<String> for TreeFilter {
+        fn matches(&self, item: &String) -> bool {
+            item.contains(self.0.as_str())
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct ExpandedNames(Vec<String>);
+
+    impl DiffExpanded<String> for ExpandedNames {
+        fn is_expanded(&self, item: &String) -> bool {
+            self.0.contains(item)
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct TreeSource(Vec<TreeItem<String>>);
+
+    #[derive(Resource, Default)]
+    struct FlatOut(Vec<FlatTreeItem<String>>);
+
+    #[test]
+    fn tree_operators_sort_filter_expand_and_flatten() {
+        let mut app = App::new();
+        app.insert_resource(TreeSource(vec![
+            TreeItem::new(
+                "root_b".into(),
+                vec![TreeItem::leaf("b_2".into()), TreeItem::leaf("b_1".into())],
+            ),
+            TreeItem::new(
+                "root_a".into(),
+                vec![
+                    TreeItem::leaf("a_match".into()),
+                    TreeItem::leaf("a_other".into()),
+                ],
+            ),
+            TreeItem::new("root_c".into(), vec![TreeItem::leaf("c_match".into())]),
+        ]))
+        .insert_resource(TreeFilter("match".into()))
+        .insert_resource(ExpandedNames(vec!["root_a".into()]))
+        .init_resource::<FlatOut>()
+        .add_systems(
+            Update,
+            from_resource(|src: &TreeSource| src.0.clone())
+                .pipe(sort_siblings(|a: &String, b: &String| a.cmp(b)))
+                .pipe(filter_tree_with_res::<TreeFilter, _>())
+                .pipe(expand_collapse::<ExpandedNames, _>())
+                .pipe(flatten_tree())
+                .pipe(|In(flat): In<Vec<FlatTreeItem<String>>>, mut out: ResMut<FlatOut>| {
+                    out.0 = flat;
+                }),
+        );
+
+        app.update();
+
+        // root_b pruned (no matches); root_a expanded -> shows a_match; root_c collapsed -> keeps has_children=true
+        assert_eq!(
+            app.world().resource::<FlatOut>().0,
+            vec![
+                FlatTreeItem {
+                    data: "root_a".into(),
+                    depth: 0,
+                    has_children: true,
+                    expanded: true,
+                },
+                FlatTreeItem {
+                    data: "a_match".into(),
+                    depth: 1,
+                    has_children: false,
+                    expanded: false,
+                },
+                FlatTreeItem {
+                    data: "root_c".into(),
+                    depth: 0,
+                    has_children: true,
+                    expanded: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn map_flat_map_and_sort_by_key() {
+        #[derive(Resource)]
+        struct Input(Vec<i32>);
+        #[derive(Resource, Default)]
+        struct Output(Vec<i32>);
+
+        let mut app = App::new();
+        app.insert_resource(Input(vec![3, 1, 2]))
+            .init_resource::<Output>()
+            .add_systems(
+                Update,
+                from_resource(|i: &Input| i.0.clone())
+                    .pipe(flat_map(|x: i32| [x, -x]))
+                    .pipe(filter(|&x: &i32| x > 0))
+                    .pipe(map(|x: i32| x * 10))
+                    .pipe(sort_by_key(|&x: &i32| x))
+                    .pipe(|In(v): In<Vec<i32>>, mut out: ResMut<Output>| out.0 = v),
+            );
+
+        app.update();
+        assert_eq!(app.world().resource::<Output>().0, vec![10, 20, 30]);
+    }
+}
