@@ -2,7 +2,7 @@
 
 use bevy::{
     prelude::*,
-    ui::diff::{apply_diff, run_diff, DiffData, DiffItem, DiffOp, DiffOutput, DiffPlan},
+    ui::diff::{apply_diff, run_diff, DiffData, DiffItem, DiffOp, DiffOutput, DiffPlan, DiffSlot},
 };
 
 const YEAR_SECONDS: f32 = 1.0;
@@ -23,7 +23,7 @@ fn main() {
                 .pipe(sort_players)
                 .pipe(run_diff)
                 .pipe(inspect_diff)
-                .pipe(apply_diff::<LeaderboardRoot, _, _, _>(player_row))
+                .pipe(apply_diff::<LeaderboardSlot, _, _, _>(player_row))
                 .after(advance_year),
         );
     app.run();
@@ -235,7 +235,8 @@ fn inspect_diff(
 }
 
 #[derive(Component, Default, Clone)]
-struct LeaderboardRoot;
+#[require(DiffSlot)]
+struct LeaderboardSlot;
 
 fn age_color(age: u32) -> Color {
     let t = ((age.saturating_sub(18)) as f32 / 24.0).clamp(0.0, 1.0);
@@ -369,7 +370,27 @@ fn showcase() -> impl SceneList {
                 flex_direction: FlexDirection::Column,
                 row_gap: px(6),
             }
-            LeaderboardRoot
+            Children [
+                Node {
+                    width: percent(100.),
+                    height: px(28.),
+                    padding: UiRect::horizontal(px(12.)),
+                    align_items: AlignItems::Center,
+                }
+                BackgroundColor(Color::srgb(0.14, 0.16, 0.22))
+                Text("Player           | Age    | ELO")
+                --
+                LeaderboardSlot
+                --
+                Node {
+                    width: percent(100.),
+                    height: px(28.),
+                    padding: UiRect::horizontal(px(12.)),
+                    align_items: AlignItems::Center,
+                }
+                BackgroundColor(Color::srgb(0.10, 0.11, 0.15))
+                Text("Static footer — click any row above to pin")
+            ]
         ]
     }
 }

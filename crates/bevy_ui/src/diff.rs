@@ -1,10 +1,15 @@
-use bevy_ecs::prelude::*;
-// use bevy_ecs::relationship::Relationship;
+use alloc::{boxed::Box, vec, vec::Vec};
+use bevy_derive::{Deref, DerefMut};
+use bevy_ecs::{
+    entity::EntityHashMap,
+    lifecycle::HookContext,
+    prelude::*,
+    world::DeferredWorld,
+};
+use bevy_log::warn_once;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_scene::prelude::*;
 use core::hash::Hash;
-// use core::marker::PhantomData;
-use bevy_derive::{Deref, DerefMut};
-use bevy_platform::collections::{HashMap, HashSet};
 
 pub trait DiffItem: Clone + Send + Sync + 'static {
     // Stable identity across frames
@@ -19,30 +24,35 @@ pub trait DiffItem: Clone + Send + Sync + 'static {
 #[derive(Component, Debug, Clone, PartialEq, Eq, Deref, DerefMut)]
 pub struct DiffData<T>(pub T);
 
-// Diff State
-// Diff Target
-// Diff Snapshot
-// #[derive(Component)]
-// // #[component(on_remove = cleanup_related::<T, R>)]
-// pub struct DiffTarget<T: DiffItem, R: Relationship = ChildOf> {
-//     pub committed: Vec<T>,
-//     // Likely needed for Move/Remove indexing and static headers/footers:
-//     // pub entities: Vec<Entity>,
-//     _rel: PhantomData<fn() -> R>,
-// }
+#[derive(Component, Default, Debug)]
+#[component(on_discard = cleanup_diff_slot)]
+pub struct DiffSlot {
+    parent: Option<Entity>,
+    rows: Vec<Entity>,
+}
 
-// impl<T: DiffItem, R: Relationship> Default for DiffTarget<T, R> {
-//     fn default() -> Self {
-//         Self { committed: Vec::new(), _rel: PhantomData }
-//     }
-// }
-//
-// impl<T: DiffItem, R: Relationship> Clone for DiffTarget<T, R> {
-//     fn clone(&self) -> Self {
-//         Self { committed: self.committed.clone(), _rel: PhantomData }
-//     }
-// }
+impl Clone for DiffSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 
+impl DiffSlot {
+    pub fn rows(&self) -> &[Entity] {
+        &self.rows
+    }
+}
+
+fn cleanup_diff_slot(mut world: DeferredWorld, context: HookContext) {
+    let rows: Vec<Entity> = world
+        .get::<DiffSlot>(context.entity)
+        .map(|slot| slot.rows.clone())
+        .unwrap_or_default();
+    let mut commands = world.commands();
+    for row in rows {
+        commands.entity(row).try_despawn();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffOp {
@@ -54,7 +64,7 @@ pub enum DiffOp {
 
 pub struct DiffOutput<T> {
     pub items: Vec<T>,
-    pub plan: DiffPlan
+    pub plan: DiffPlan,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,14 +75,12 @@ pub enum DiffPlan {
     /// Apply an incremental edit script
     Edit(Vec<DiffOp>),
     /// Despawn all managed rows and respawn them
-    Reset
+    Reset,
 }
 
-pub fn run_diff<T>(
-    In(new_items): In<Vec<T>>,
-    mut prev: Local<Vec<T>>,
-) -> DiffOutput<T>
-where T: DiffItem,
+pub fn run_diff<T>(In(new_items): In<Vec<T>>, mut prev: Local<Vec<T>>) -> DiffOutput<T>
+where
+    T: DiffItem,
 {
     let ops = calculate_diff(&prev, &new_items);
     let plan = if ops.is_empty() {
@@ -83,16 +91,8 @@ where T: DiffItem,
     };
     DiffOutput {
         items: new_items,
-        plan
+        plan,
     }
-}
-
-#[derive(Default)]
-pub struct ApplyDiffState {
-    // Container we last synced onto
-    target: Option<Entity>,
-    // Managed entities
-    rows: Vec<Entity>
 }
 
 pub fn apply_diff<M, T, S, F>(
@@ -106,78 +106,147 @@ where
 {
     IntoSystem::into_system(
         move |In(diff): In<DiffOutput<T>>,
-              mut state: Local<ApplyDiffState>,
-              query: Query<Entity, With<M>>,
-            mut commands: Commands| {
-            let Ok(target) = query.single() else { return; }; //TODO MULTIPLE
-            let plan = if state.target!= Some(target) {
-                state.target = Some(target);
-                DiffPlan::Reset
-            } else {
-                diff.plan
-            };
-            match plan {
-                DiffPlan::Unchanged => {
-                    // ?
-                },
-                DiffPlan::Reset => {
-                    for e in state.rows.drain(..) {
+              mut slots: Query<(Entity, Option<&ChildOf>, &mut DiffSlot), With<M>>,
+              mut commands: Commands| {
+            for (anchor, child_of, mut slot) in &mut slots {
+                let Some(parent) = child_of.map(ChildOf::parent) else {
+                    if slot.parent.take().is_some() {
+                        for e in slot.rows.drain(..) {
+                            commands.entity(e).try_despawn();
+                        }
+                    } else {
+                        warn_once!(
+                            "DiffSlot entity {anchor} has no ChildOf parent; \
+                             place DiffSlot as a child of the target container."
+                        );
+                    }
+                    continue;
+                };
+
+                let is_reset = slot.parent != Some(parent) || matches!(diff.plan, DiffPlan::Reset);
+                if is_reset {
+                    slot.parent = Some(parent);
+                    for e in slot.rows.drain(..) {
                         commands.entity(e).try_despawn();
                     }
                     for item in &diff.items {
-                        let e =commands.spawn_scene(template(item)).insert((ChildOf(target), DiffData(item.clone()))).id();
-                        state.rows.push(e);
+                        let e = commands
+                            .spawn_scene(template(item))
+                            .insert((ChildOf(parent), DiffData(item.clone())))
+                            .id();
+                        slot.rows.push(e);
+                    }
+                    splice_after_anchor(&mut commands, parent, anchor, &slot.rows);
+                    continue;
+                }
+
+                let DiffPlan::Edit(ref ops) = diff.plan else {
+                    continue;
+                };
+
+                let mut old: Vec<Option<Entity>> = slot.rows.drain(..).map(Some).collect();
+                let mut next: Vec<Option<Entity>> = vec![None; diff.items.len()];
+                let mut order_changed = false;
+                for &op in ops {
+                    match op {
+                        DiffOp::Remove { old_index } => {
+                            if let Some(e) = old[old_index].take() {
+                                commands.entity(e).try_despawn();
+                            }
+                        }
+                        DiffOp::Move {
+                            old_index,
+                            new_index,
+                        } => {
+                            next[new_index] = old[old_index].take();
+                            order_changed = true;
+                        }
+                        DiffOp::Insert { new_index } => {
+                            let item = &diff.items[new_index];
+                            let e = commands
+                                .spawn_scene(template(item))
+                                .insert((ChildOf(parent), DiffData(item.clone())))
+                                .id();
+                            next[new_index] = Some(e);
+                            order_changed = true;
+                        }
+                        DiffOp::Update { .. } => {}
                     }
                 }
-                DiffPlan::Edit(ops) => {
-                    let mut old: Vec<Option<Entity>> = state.rows.drain(..).map(Some).collect();
-                    let mut next: Vec<Option<Entity>> = vec![None; diff.items.len()];
-                    let mut order_changed = false;
-                    for &op in &ops {
-                        match op {
-                            DiffOp::Remove { old_index } => {
-                                if let Some(e) = old[old_index].take() {
-                                    commands.entity(e).try_despawn();
-                                }
-                            }
-                            DiffOp::Move { old_index, new_index } => {
-                                next[new_index] = old[old_index].take();
-                                order_changed = true;
-                            }
-                            DiffOp::Insert { new_index } => {
-                                let item = &diff.items[new_index];
-                                let e = commands.spawn_scene(template(item)).insert((ChildOf(target), DiffData(item.clone()))).id();
-                                next[new_index] = Some(e);
-                                order_changed = true;
-                            }
-                            DiffOp::Update { .. } => {}
-                        }
-                    }
 
-                    // Place LIS survivors in order
-                    let mut unmoved = old.into_iter().flatten();
-                    for slot in &mut next {
-                        if slot.is_none() {
-                            *slot = unmoved.next();
-                        }
+                // Place LIS survivors in order
+                let mut unmoved = old.into_iter().flatten();
+                for entry in &mut next {
+                    if entry.is_none() {
+                        *entry = unmoved.next();
                     }
+                }
 
-                    state.rows = next.into_iter().flatten().collect();
+                slot.rows = next.into_iter().flatten().collect();
 
-                    for &op in &ops {
-                        if let DiffOp::Update { new_index } = op {
-                            commands.entity(state.rows[new_index])
-                                .insert(DiffData(diff.items[new_index].clone()));
-                        }
+                for &op in ops {
+                    if let DiffOp::Update { new_index } = op {
+                        commands
+                            .entity(slot.rows[new_index])
+                            .try_insert(DiffData(diff.items[new_index].clone()));
                     }
+                }
 
-                    if order_changed {
-                        commands.entity(target).replace_related::<ChildOf>(&state.rows);
-                    }
+                if order_changed {
+                    splice_after_anchor(&mut commands, parent, anchor, &slot.rows);
                 }
             }
-        }
+        },
     )
+}
+
+fn splice_after_anchor(commands: &mut Commands, parent: Entity, anchor: Entity, rows: &[Entity]) {
+    if rows.is_empty() {
+        return;
+    }
+    let rows: Box<[Entity]> = rows.into();
+    commands.queue(move |world: &mut World| {
+        let Ok(mut parent) = world.get_entity_mut(parent) else {
+            return;
+        };
+        let Some(children) = parent.get::<Children>() else {
+            return;
+        };
+        let Some(anchor_pos) = children.iter().position(|e| e == anchor) else {
+            return;
+        };
+
+        let row_rank: EntityHashMap<usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| (e, i + 1))
+            .collect();
+
+        let sort_key = |index: usize, entity: Entity| -> (usize, usize) {
+            match row_rank.get(&entity) {
+                Some(&rank) => (anchor_pos, rank),
+                None => (index, 0),
+            }
+        };
+
+        if children
+            .iter()
+            .enumerate()
+            .map(|(i, e)| sort_key(i, e))
+            .is_sorted()
+        {
+            return;
+        }
+
+        let keys: EntityHashMap<(usize, usize)> = children
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e, sort_key(i, e)))
+            .collect();
+        if let Some(mut children) = parent.get_mut::<Children>() {
+            children.sort_by_key(|e| keys.get(e).copied().unwrap_or((usize::MAX, 0)));
+        }
+    });
 }
 
 pub fn calculate_diff<T: DiffItem>(old: &[T], new: &[T]) -> Vec<DiffOp> {
