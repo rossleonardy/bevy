@@ -115,7 +115,7 @@ where
             };
             match plan {
                 DiffPlan::Unchanged => {
-                    println!("unchanged...");
+                    // ?
                 },
                 DiffPlan::Reset => {
                     for e in state.rows.drain(..) {

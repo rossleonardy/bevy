@@ -1,73 +1,175 @@
-//! Demonstrates a data-driven list widget in `bevy_ui_widgets`.
+//! Demonstrates a data-driven list widget with a live ELO leaderboard.
 
 use bevy::{
-    input_focus::tab_navigation::{TabGroup, TabNavigationPlugin},
     prelude::*,
+    ui::diff::{apply_diff, run_diff, DiffItem, DiffOp, DiffOutput, DiffPlan},
 };
 
-use bevy::ui::diff::DiffOutput;
-use bevy::ui::diff::DiffOp;
-use bevy::ui::diff::DiffItem;
-use bevy::ui::diff::run_diff;
-use bevy::ui::diff::apply_diff;
-
+const YEAR_SECONDS: f32 = 1.0;
+const BADGES: &[&str] = &[
+    "[FOX]", "[OCT]", "[OWL]", "[WLF]", "[LIO]", "[FRG]", "[BEE]", "[SHK]", "[DRG]", "[EGL]",
+];
 
 fn main() {
     let mut app = App::new();
-    app
-        .add_plugins((DefaultPlugins, TabNavigationPlugin))
-        .add_systems(Startup, showcase.spawn());
-
-    app.init_resource::<PlayerList>();
-
-    app.add_systems(Update,
-                    from_resource(|players: &PlayerList| players.0.clone())
-                        .pipe(run_diff::<Player>)
-                        .pipe(apply_diff::<PlayerListRoot, _, _, _>(player_row)));
-
-
+    app.add_plugins(DefaultPlugins)
+        .init_resource::<Leaderboard>()
+        .add_systems(Startup, showcase.spawn())
+        .add_systems(Update, (advance_year, update_status_text))
+        .add_systems(
+            Update,
+            from_resource(|lb: &Leaderboard| lb.players.clone())
+                .pipe(filter_players)
+                .pipe(sort_players)
+                .pipe(run_diff)
+                .pipe(inspect_diff)
+                .pipe(apply_diff::<LeaderboardRoot, _, _, _>(player_row))
+                .after(advance_year),
+        );
     app.run();
 }
 
-#[derive(Resource)]
-struct PlayerList(Vec<Player>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Elo,
+    Age,
+    Id,
+}
 
-impl Default for PlayerList {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterBy {
+    All,
+    Under30,
+    HighElo,
+}
+
+#[derive(Resource)]
+struct Leaderboard {
+    players: Vec<Player>,
+    next_id: u32,
+    year: u32,
+    paused: bool,
+    sort: SortBy,
+    filter: FilterBy,
+    timer: Timer,
+}
+
+impl Default for Leaderboard {
     fn default() -> Self {
-        Self(vec![Player { name: "Player 1".to_string() }])
+        let mut lb = Self {
+            players: Vec::new(),
+            next_id: 1,
+            year: 1,
+            paused: false,
+            sort: SortBy::Elo,
+            filter: FilterBy::All,
+            timer: Timer::from_seconds(YEAR_SECONDS, TimerMode::Repeating),
+        };
+        for _ in 0..8 {
+            lb.spawn_player();
+        }
+        lb
     }
 }
 
-#[derive(Clone, Hash,)]
+impl Leaderboard {
+    fn step_year(&mut self) {
+        self.year += 1;
+        for p in &mut self.players {
+            p.age += 1;
+            p.evolve_elo();
+        }
+        self.players.retain(|p| p.age < p.retirement_age());
+
+        // ~50% chance to spawn a new player each year (or guarantee at least 3 players)
+        if self.players.len() < 3 || hash(self.year ^ self.next_id) % 100 < 50 {
+            self.spawn_player();
+        }
+    }
+
+    fn spawn_player(&mut self) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let h = hash(id ^ self.year.wrapping_mul(2654435761));
+        let badge = BADGES[(h as usize) % BADGES.len()];
+        self.players.push(Player {
+            id,
+            name: format!("{badge} Player #{id}"),
+            age: 18 + (h % 8),
+            elo: 1150 + ((h >> 8) % 350) as i32,
+        });
+    }
+}
+
+#[derive(Clone)]
 struct Player {
+    id: u32,
     name: String,
+    age: u32,
+    elo: i32,
+}
+
+impl Player {
+    fn retirement_age(&self) -> u32 {
+        28 + (hash(self.id) % 15)
+    }
+
+    fn evolve_elo(&mut self) {
+        let seed = hash(self.id);
+        let delta = match self.id % 3 {
+            0 => 15 + (seed % 25) as i32, // steadily improves
+            1 => {
+                // oscillates up and down
+                let phase = (self.age as f32 + (seed % 10) as f32) * 0.9;
+                (phase.sin() * 45.0) as i32
+            }
+            _ => -10 - (seed % 20) as i32, // declines over time
+        };
+        self.elo = (self.elo + delta).clamp(600, 2800);
+    }
 }
 
 impl DiffItem for Player {
-    type Id = String;
+    type Id = u32;
     fn id(&self) -> &Self::Id {
-        &self.name
+        &self.id
     }
     fn content_eq(&self, other: &Self) -> bool {
-        self.name == other.name
+        self.age == other.age && self.elo == other.elo && self.name == other.name
     }
 }
 
-pub fn player_row(player: &Player) -> impl Scene + use<> {
-    bsn! {
-        Node {
-            width: percent(100.),
-            height: px(48.),
-            display: Display::Flex,
-            align_items: AlignItems::Center,
-        }
-        BackgroundColor(Color::srgb(0.06, 0.07, 0.09))
-        Text({player.name.clone()})
+fn hash(mut x: u32) -> u32 {
+    x = x.wrapping_mul(0x45d9f3b);
+    x = (x ^ (x >> 16)).wrapping_mul(0x45d9f3b);
+    x ^ (x >> 16)
+}
+
+fn advance_year(time: Res<Time>, mut lb: ResMut<Leaderboard>) {
+    if !lb.paused && lb.timer.tick(time.delta()).just_finished() {
+        lb.step_year();
     }
 }
 
+fn filter_players(In(mut list): In<Vec<Player>>, lb: Res<Leaderboard>) -> Vec<Player> {
+    list.retain(|p| match lb.filter {
+        FilterBy::All => true,
+        FilterBy::Under30 => p.age < 30,
+        FilterBy::HighElo => p.elo >= 1400,
+    });
+    list
+}
 
-pub fn from_resource<R, T>(
+fn sort_players(In(mut list): In<Vec<Player>>, lb: Res<Leaderboard>) -> Vec<Player> {
+    match lb.sort {
+        SortBy::Elo => list.sort_by(|a, b| b.elo.cmp(&a.elo).then(a.id.cmp(&b.id))),
+        SortBy::Age => list.sort_by(|a, b| a.age.cmp(&b.age).then(a.id.cmp(&b.id))),
+        SortBy::Id => list.sort_by_key(|a| a.id),
+    }
+    list
+}
+
+fn from_resource<R, T>(
     mut extract: impl FnMut(&R) -> Vec<T> + Send + Sync + 'static,
 ) -> impl System<In = (), Out = Vec<T>>
 where
@@ -77,18 +179,99 @@ where
     IntoSystem::into_system(move |res: Res<R>| extract(&res))
 }
 
+#[derive(Component, Default, Clone)]
+struct StatusText;
 
+fn update_status_text(lb: Res<Leaderboard>, mut text: Query<&mut Text, With<StatusText>>) {
+    if !lb.is_changed() {
+        return;
+    }
+    let state = if lb.paused { "Paused" } else { "Playing" };
+    let sort = match lb.sort {
+        SortBy::Elo => "ELO",
+        SortBy::Age => "Age",
+        SortBy::Id => "ID",
+    };
+    let filter = match lb.filter {
+        FilterBy::All => "All",
+        FilterBy::Under30 => "<30",
+        FilterBy::HighElo => "1400+",
+    };
+    for mut t in &mut text {
+        t.0 = format!(
+            "Year {} | {state} | Sort: {sort} | Filter: {filter}",
+            lb.year
+        );
+    }
+}
 
 #[derive(Component, Default, Clone)]
-struct PlayerListRoot;
+struct DiffHudText;
 
-fn low_level_api() -> impl SceneList {
-    bsn_list! {
+#[derive(Component)]
+struct Pinned;
+
+fn inspect_diff(
+    In(output): In<DiffOutput<Player>>,
+    mut hud: Query<&mut Text, With<DiffHudText>>,
+) -> DiffOutput<Player> {
+    if let DiffPlan::Edit(ref ops) = output.plan {
+        let (mut ins, mut rem, mut upd, mut mov) = (0, 0, 0, 0);
+        for op in ops {
+            match op {
+                DiffOp::Insert { .. } => ins += 1,
+                DiffOp::Remove { .. } => rem += 1,
+                DiffOp::Update { .. } => upd += 1,
+                DiffOp::Move { .. } => mov += 1,
+            }
+        }
+        for mut t in &mut hud {
+            t.0 = format!(
+                "Last diff:   +{ins} ins   |   -{rem} rem   |   ~{upd} upd   |   ^{mov} mov"
+            );
+        }
+    }
+    output
+}
+
+#[derive(Component, Default, Clone)]
+struct LeaderboardRoot;
+
+#[derive(Component, Default, Clone)]
+struct PlayerRow;
+
+fn player_row(player: &Player) -> impl Scene + use<> {
+    let t = ((player.age.saturating_sub(18)) as f32 / 24.0).clamp(0.0, 1.0);
+    let bg = Color::srgb(0.10 + 0.28 * t, 0.16 - 0.06 * t, 0.28 - 0.18 * t);
+    bsn! {
+        PlayerRow
         Node {
             width: percent(100.),
-            height: percent(100.),
+            height: px(36.),
+            padding: UiRect::horizontal(px(12.)),
+            display: Display::Flex,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
         }
-        PlayerListRoot
+        BackgroundColor(bg)
+        Text({format!("{:<16} | Age: {:>2} | ELO: {:>4}", player.name, player.age, player.elo)})
+    }
+}
+
+fn action_button(label: &'static str, action: fn(&mut Leaderboard)) -> impl SceneList {
+    bsn_list! {
+        Node {
+            padding: UiRect::axes(px(12.), px(6.)),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+        }
+        BackgroundColor(Color::srgb(0.2, 0.24, 0.32))
+        on(move |_: On<PointerClick>, mut lb: ResMut<Leaderboard>| {
+            action(&mut lb);
+        })
+        Children [
+            Text({label.to_string()})
+        ]
     }
 }
 
@@ -102,12 +285,74 @@ fn showcase() -> impl SceneList {
             padding: UiRect::all(px(24)),
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Start,
             row_gap: px(12),
         }
         BackgroundColor(Color::srgb(0.06, 0.07, 0.09))
         Children [
-            {low_level_api()}
+            Node {
+                display: Display::Flex,
+                align_items: AlignItems::Center,
+                column_gap: px(12),
+            }
+            Children [
+                {action_button("Play", |lb| lb.paused = false)}
+                --
+                {action_button("Pause", |lb| lb.paused = true)}
+                --
+                {action_button("+1 Year", |lb| lb.step_year())}
+                --
+                StatusText
+                Text("Year 1 | Playing | Sort: ELO | Filter: All")
+            ]
+            --
+            Node {
+                display: Display::Flex,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+            }
+            Children [
+                Text("Sort:")
+                --
+                {action_button("ELO", |lb| lb.sort = SortBy::Elo)}
+                --
+                {action_button("Age", |lb| lb.sort = SortBy::Age)}
+                --
+                {action_button("ID", |lb| lb.sort = SortBy::Id)}
+                --
+                Text("  Filter:")
+                --
+                {action_button("All", |lb| lb.filter = FilterBy::All)}
+                --
+                {action_button("<30", |lb| lb.filter = FilterBy::Under30)}
+                --
+                {action_button("1400+", |lb| lb.filter = FilterBy::HighElo)}
+            ]
+            --
+            DiffHudText
+            Text("Last diff: (initial) | click any row to pin")
+            --
+            Node {
+                width: px(640),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+            }
+            LeaderboardRoot
+            on(
+                |click: On<PointerClick>,
+                 mut commands: Commands,
+                 rows: Query<Has<Pinned>, With<PlayerRow>>| {
+                    let e = click.original_event_target();
+                    let Ok(is_pinned) = rows.get(e) else { return };
+                    if is_pinned {
+                        commands.entity(e).remove::<(Pinned, Outline)>();
+                    } else {
+                        commands
+                            .entity(e)
+                            .insert((Pinned, Outline::new(px(2.), px(0.), Color::WHITE)));
+                    }
+                },
+            )
         ]
     }
 }
