@@ -1,8 +1,9 @@
 use bevy_ecs::prelude::*;
-use bevy_ecs::relationship::Relationship;
+// use bevy_ecs::relationship::Relationship;
 use bevy_scene::prelude::*;
 use core::hash::Hash;
-use core::marker::PhantomData;
+// use core::marker::PhantomData;
+use bevy_derive::{Deref, DerefMut};
 use bevy_platform::collections::{HashMap, HashSet};
 
 pub trait DiffItem: Clone + Send + Sync + 'static {
@@ -15,6 +16,8 @@ pub trait DiffItem: Clone + Send + Sync + 'static {
     fn content_eq(&self, other: &Self) -> bool;
 }
 
+#[derive(Component, Debug, Clone, PartialEq, Eq, Deref, DerefMut)]
+pub struct DiffData<T>(pub T);
 
 // Diff State
 // Diff Target
@@ -122,7 +125,7 @@ where
                         commands.entity(e).try_despawn();
                     }
                     for item in &diff.items {
-                        let e =commands.spawn_scene(template(item)).insert(ChildOf(target)).id();
+                        let e =commands.spawn_scene(template(item)).insert((ChildOf(target), DiffData(item.clone()))).id();
                         state.rows.push(e);
                     }
                 }
@@ -142,7 +145,8 @@ where
                                 order_changed = true;
                             }
                             DiffOp::Insert { new_index } => {
-                                let e = commands.spawn_scene(template(&diff.items[new_index])).insert(ChildOf(target)).id();
+                                let item = &diff.items[new_index];
+                                let e = commands.spawn_scene(template(item)).insert((ChildOf(target), DiffData(item.clone()))).id();
                                 next[new_index] = Some(e);
                                 order_changed = true;
                             }
@@ -163,7 +167,7 @@ where
                     for &op in &ops {
                         if let DiffOp::Update { new_index } = op {
                             commands.entity(state.rows[new_index])
-                                .apply_scene(template(&diff.items[new_index]));
+                                .insert(DiffData(diff.items[new_index].clone()));
                         }
                     }
 

@@ -2,7 +2,7 @@
 
 use bevy::{
     prelude::*,
-    ui::diff::{apply_diff, run_diff, DiffItem, DiffOp, DiffOutput, DiffPlan},
+    ui::diff::{apply_diff, run_diff, DiffData, DiffItem, DiffOp, DiffOutput, DiffPlan},
 };
 
 const YEAR_SECONDS: f32 = 1.0;
@@ -15,7 +15,7 @@ fn main() {
     app.add_plugins(DefaultPlugins)
         .init_resource::<Leaderboard>()
         .add_systems(Startup, showcase.spawn())
-        .add_systems(Update, (advance_year, update_status_text))
+        .add_systems(Update, (advance_year, update_status_text, sync_player_rows))
         .add_systems(
             Update,
             from_resource(|lb: &Leaderboard| lb.players.clone())
@@ -237,14 +237,32 @@ fn inspect_diff(
 #[derive(Component, Default, Clone)]
 struct LeaderboardRoot;
 
-#[derive(Component, Default, Clone)]
-struct PlayerRow;
+fn age_color(age: u32) -> Color {
+    let t = ((age.saturating_sub(18)) as f32 / 24.0).clamp(0.0, 1.0);
+    Color::srgb(0.10 + 0.28 * t, 0.16 - 0.06 * t, 0.28 - 0.18 * t)
+}
+
+fn format_player(player: &Player) -> String {
+    format!(
+        "{:<16} | Age: {:>2} | ELO: {:>4}",
+        player.name, player.age, player.elo
+    )
+}
+
+fn sync_player_rows(
+    mut rows: Query<
+        (&DiffData<Player>, &mut Text, &mut BackgroundColor),
+        Changed<DiffData<Player>>,
+    >,
+) {
+    for (player, mut text, mut bg) in &mut rows {
+        text.0 = format_player(player);
+        bg.0 = age_color(player.age);
+    }
+}
 
 fn player_row(player: &Player) -> impl Scene + use<> {
-    let t = ((player.age.saturating_sub(18)) as f32 / 24.0).clamp(0.0, 1.0);
-    let bg = Color::srgb(0.10 + 0.28 * t, 0.16 - 0.06 * t, 0.28 - 0.18 * t);
     bsn! {
-        PlayerRow
         Node {
             width: percent(100.),
             height: px(36.),
@@ -253,8 +271,22 @@ fn player_row(player: &Player) -> impl Scene + use<> {
             align_items: AlignItems::Center,
             justify_content: JustifyContent::SpaceBetween,
         }
-        BackgroundColor(bg)
-        Text({format!("{:<16} | Age: {:>2} | ELO: {:>4}", player.name, player.age, player.elo)})
+        BackgroundColor({age_color(player.age)})
+        Text({format_player(player)})
+        on(
+            |click: On<PointerClick>,
+             mut commands: Commands,
+             pinned: Query<(), With<Pinned>>| {
+                let e = click.event_target();
+                if pinned.contains(e) {
+                    commands.entity(e).remove::<(Pinned, Outline)>();
+                } else {
+                    commands
+                        .entity(e)
+                        .insert((Pinned, Outline::new(px(2.), px(0.), Color::WHITE)));
+                }
+            },
+        )
     }
 }
 
@@ -338,21 +370,6 @@ fn showcase() -> impl SceneList {
                 row_gap: px(6),
             }
             LeaderboardRoot
-            on(
-                |click: On<PointerClick>,
-                 mut commands: Commands,
-                 rows: Query<Has<Pinned>, With<PlayerRow>>| {
-                    let e = click.original_event_target();
-                    let Ok(is_pinned) = rows.get(e) else { return };
-                    if is_pinned {
-                        commands.entity(e).remove::<(Pinned, Outline)>();
-                    } else {
-                        commands
-                            .entity(e)
-                            .insert((Pinned, Outline::new(px(2.), px(0.), Color::WHITE)));
-                    }
-                },
-            )
         ]
     }
 }
