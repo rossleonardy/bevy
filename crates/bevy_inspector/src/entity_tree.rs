@@ -30,22 +30,23 @@ use bevy_ecs::{
     world::World,
 };
 use bevy_feathers::{
-    constants::{fonts, size},
+    constants::{fonts, icons, size},
     containers::{subpane, subpane_body, subpane_header},
     controls::{
-        FeathersFlatTreeItem, FeathersFlatTreeView, FeathersTextInput, FeathersTextInputContainer,
-        FeathersTreeItemHeader, FeathersTreeItemToggle,
+        FeathersFlatTreeView, FeathersTextInput, FeathersTextInputContainer, FeathersTreeItem,
+        FeathersTreeItemChevron, FeathersTreeItemHeader, FeathersTreeItemToggle,
     },
     display::{caption, icon},
     font_styles::InheritableFont,
     theme::{
-        SurfaceLevel, ThemeBackgroundColor, ThemeContext, ThemeTextColor, ThemeToken, ThemedText,
+        InheritableThemeTextColor, SurfaceLevel, ThemeBackgroundColor, ThemeContext,
+        ThemeTextColor, ThemeToken, ThemedText,
     },
     tokens,
 };
 use bevy_fuzzy::{segments, FuzzyPattern};
 use bevy_log::warn;
-use bevy_picking::{events::PointerClick, pointer::PointerButton, Pickable};
+use bevy_picking::{events::PointerClick, hover::Hovered, pointer::PointerButton, Pickable};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_scene::{bsn, bsn_list, on, CommandsSceneExt, Scene, WorldSceneExt};
@@ -56,18 +57,18 @@ use bevy_text::{
 use bevy_time::{Real, Time};
 use bevy_ui::{
     diff::{
-        apply_diff_with, count_into_component, expand_collapse, flatten_tree, run_diff, tap,
-        window, DiffExpanded, DiffHandler, DiffItem, DiffRange, DiffSlot, DiffTreeItem,
-        FlatDiffTreeItem,
+        apply_diff_with, count_into_component, run_diff, tap, window, DiffHandler, DiffItem,
+        DiffRange, DiffSlot, FlatDiffTreeItem,
     },
     percent, px,
     widget::Text,
-    BorderRadius, ComputedNode, Display, Expanded, Node, Overflow, PositionType, ScrollIntoView,
-    ScrollPosition, Selected, UiRect, Val,
+    AlignItems, BorderRadius, ComputedNode, Display, Expanded, FlexDirection, JustifyContent, Node,
+    Overflow, PositionType, ScrollIntoView, ScrollPosition, Selected, UiRect, Val,
 };
 use bevy_ui_widgets::{
     sync_flat_tree_spacers, sync_flat_tree_viewport, tree_view_self_update, FlatTreeViewport,
-    SelectedTreeItem, TreeItem, TreeItemChildren, TreeItemExpandChange, ValueChange,
+    SelectedTreeItem, TreeItem, TreeItemChildren, TreeItemExpandChange, TreeItemToggle,
+    ValueChange,
 };
 use bevy_utils::DebugName;
 
@@ -212,17 +213,6 @@ pub struct EntityTreeExpanded {
     pub expanded: HashSet<InspectableEntity>,
     /// Source header nodes that the user explicitly collapsed (headers default to expanded).
     pub collapsed_headers: HashSet<InspectorSource>,
-}
-
-impl DiffExpanded<EntityTreeRow> for EntityTreeExpanded {
-    fn is_expanded(&self, item: &EntityTreeRow) -> bool {
-        match &item.kind {
-            EntityTreeRowKind::Header { source, .. } => !self.collapsed_headers.contains(source),
-            EntityTreeRowKind::Entity(data) => self
-                .expanded
-                .contains(&InspectableEntity::new(data.inspected, data.source)),
-        }
-    }
 }
 
 /// The filter the entity tree last applied, and the rows that were expanded before it.
@@ -477,8 +467,6 @@ pub(crate) fn entity_tree_sync_systems() -> ScheduleConfigs<ScheduleSystem> {
         (
             prepare_entity_tree_filter,
             read_entity_tree
-                .pipe(expand_collapse::<EntityTreeExpanded, _>())
-                .pipe(flatten_tree())
                 .pipe(tap(scroll_viewport_to_reveal))
                 .pipe(count_into_component::<FlatTreeViewport, _>())
                 .pipe(window::<FlatTreeViewport, _>())
@@ -683,7 +671,7 @@ fn prepare_entity_tree_filter(world: &mut World) {
     state.filtered = filtered;
 }
 
-fn read_entity_tree(world: &World) -> Vec<DiffTreeItem<EntityTreeRow>> {
+fn read_entity_tree(world: &World) -> Vec<FlatDiffTreeItem<EntityTreeRow>> {
     let sources = Sources::new(world);
     let roots = sources.roots();
     let expanded = world.resource::<EntityTreeExpanded>();
@@ -694,18 +682,12 @@ fn read_entity_tree(world: &World) -> Vec<DiffTreeItem<EntityTreeRow>> {
         filter: filtered,
     };
 
-    let mut headers = Vec::with_capacity(roots.len());
+    let estimated = roots.iter().map(|(_, r)| r.len() + 1).sum();
+    let mut flat = Vec::with_capacity(estimated);
     for (source, root_entities) in &roots {
-        let children = if expanded.collapsed_headers.contains(source) {
-            Vec::new()
-        } else {
-            root_entities
-                .iter()
-                .filter(|root| shown.keeps(root))
-                .filter_map(|root| build_entity_node(&shown, &expanded.expanded, root))
-                .collect()
-        };
-        headers.push(DiffTreeItem {
+        let header_expanded = !expanded.collapsed_headers.contains(source);
+        let has_children = root_entities.iter().any(|root| shown.keeps(root));
+        flat.push(FlatDiffTreeItem {
             data: EntityTreeRow {
                 id: EntityTreeNodeId::Header(*source),
                 kind: EntityTreeRowKind::Header {
@@ -713,31 +695,34 @@ fn read_entity_tree(world: &World) -> Vec<DiffTreeItem<EntityTreeRow>> {
                     label: header_label(*source),
                 },
             },
-            children,
-            expanded: true,
+            depth: 0,
+            has_children,
+            expanded: header_expanded,
         });
+        if header_expanded {
+            for root in root_entities {
+                if shown.keeps(root) {
+                    push_entity_flat(&shown, &expanded.expanded, root, 1, &mut flat);
+                }
+            }
+        }
     }
-    headers
+    flat
 }
 
-fn build_entity_node(
+fn push_entity_flat(
     shown: &ShownTree,
     expanded_set: &HashSet<InspectableEntity>,
     entity: &InspectableEntity,
-) -> Option<DiffTreeItem<EntityTreeRow>> {
-    let inspected_world = shown.sources.get_world(entity.source)?;
+    depth: usize,
+    out: &mut Vec<FlatDiffTreeItem<EntityTreeRow>>,
+) {
+    let Some(inspected_world) = shown.sources.get_world(entity.source) else {
+        return;
+    };
     let visible_kids = shown.children(entity);
     let expandable = !visible_kids.is_empty();
     let is_expanded = expanded_set.contains(entity);
-
-    let children = if is_expanded && expandable {
-        visible_kids
-            .iter()
-            .filter_map(|child| build_entity_node(shown, expanded_set, child))
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     let label = shown.label(inspected_world, entity);
     let hidden = is_hidden(inspected_world, entity.entity);
@@ -746,7 +731,7 @@ fn build_entity_node(
         .flatten()
         .map(|visibility| *visibility == Visibility::Hidden);
 
-    Some(DiffTreeItem {
+    out.push(FlatDiffTreeItem {
         data: EntityTreeRow {
             id: EntityTreeNodeId::Entity(entity.clone()),
             kind: EntityTreeRowKind::Entity(EntityRowData {
@@ -758,9 +743,16 @@ fn build_entity_node(
                 eye,
             }),
         },
-        children,
+        depth,
+        has_children: expandable,
         expanded: is_expanded,
-    })
+    });
+
+    if is_expanded && expandable {
+        for child in &visible_kids {
+            push_entity_flat(shown, expanded_set, child, depth + 1, out);
+        }
+    }
 }
 
 fn sync_entity_tree_filter_note(
@@ -796,29 +788,27 @@ impl DiffHandler<FlatDiffTreeItem<EntityTreeRow>> for EntityTreeRowHandler {
         if flat.expanded {
             commands.entity(row).insert(Expanded);
         }
-        let flat = flat.clone();
-        commands.queue(move |world: &mut World| match &flat.data.kind {
+        match &flat.data.kind {
             EntityTreeRowKind::Header { .. } => {
-                if let Some(parent) = world.get::<ChildOf>(row).map(ChildOf::parent)
-                    && let Some(mut node) = world.get_mut::<Node>(parent)
-                {
-                    node.row_gap = px(2);
-                }
-                style_row(world, row, true);
+                commands.queue(move |world: &mut World| {
+                    if let Some(parent) = world.get::<ChildOf>(row).map(ChildOf::parent)
+                        && let Some(mut node) = world.get_mut::<Node>(parent)
+                    {
+                        node.row_gap = px(2);
+                    }
+                });
             }
             EntityTreeRowKind::Entity(data) => {
-                style_row(world, row, data.expandable);
-                sync_row_guides(world, row, flat.depth as u32);
-                if let Some(hidden) = data.eye {
-                    spawn_eye(world, row, data.inspected, hidden);
-                }
-                if !data.label.matched.is_empty()
-                    && let Some(label_entity) = row_label_entity(world, row)
-                {
-                    write_label(world, label_entity, data.label.clone());
+                if !data.label.matched.is_empty() {
+                    let label = data.label.clone();
+                    commands.queue(move |world: &mut World| {
+                        if let Some(label_entity) = row_label_entity(world, row) {
+                            write_label(world, label_entity, label);
+                        }
+                    });
                 }
             }
-        });
+        }
         row
     }
 
@@ -893,51 +883,10 @@ impl DiffHandler<FlatDiffTreeItem<EntityTreeRow>> for EntityTreeRowHandler {
                 if expandable_changed {
                     show_leaf_dot(world, row, !expandable);
                 }
-                if level_changed {
-                    sync_row_guides(world, row, level);
-                }
             });
         }
 
         None
-    }
-}
-
-fn sync_row_guides(world: &mut World, row: Entity, depth: u32) {
-    let existing: Vec<Entity> = world
-        .get::<Children>(row)
-        .map(|children| {
-            children
-                .iter()
-                .copied()
-                .filter(|child| world.get::<InspectorTreeGuide>(*child).is_some())
-                .collect()
-        })
-        .unwrap_or_default();
-    if existing.len() == depth as usize {
-        return;
-    }
-    for guide in existing {
-        if let Ok(ent) = world.get_entity_mut(guide) {
-            ent.despawn();
-        }
-    }
-    for level in 0..depth {
-        let left = px(INDENT_STEP * level as f32 + ROW_PADDING + 0.5 * (TOGGLE_WIDTH - GUIDE_WIDTH));
-        world.spawn((
-            InspectorTreeGuide { level },
-            Node {
-                position_type: PositionType::Absolute,
-                top: px(0),
-                bottom: px(-2),
-                left,
-                width: px(GUIDE_WIDTH),
-                ..Default::default()
-            },
-            ThemeBackgroundColor(tokens::TREE_GUIDE),
-            Pickable::IGNORE,
-            ChildOf(row),
-        ));
     }
 }
 
@@ -947,7 +896,7 @@ fn entity_tree_row(flat: &FlatDiffTreeItem<EntityTreeRow>) -> Box<dyn Scene> {
         EntityTreeRowKind::Header { source, label } => {
             Box::new(header_row(*source, label.clone(), level))
         }
-        EntityTreeRowKind::Entity(data) => Box::new(entity_row(data, level)),
+        EntityTreeRowKind::Entity(data) => entity_row(data, level),
     }
 }
 
@@ -1255,32 +1204,239 @@ fn restore_selection(
 }
 
 fn header_row(source: InspectorSource, label: String, level: u32) -> impl Scene + use<> {
+    let indent = px(INDENT_STEP * level as f32);
     bsn! {
         template(move |_| Ok(InspectorHeaderRow { source }))
-        @FeathersFlatTreeItem {
-            @expandable: true,
-            @level: {level},
-            @label: bsn_list! { @row_label(label) },
+        FeathersTreeItem
+        Node {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
         }
+        TreeItem {
+            expandable: true,
+            level: {level},
+        }
+        Children [
+            FeathersTreeItemHeader
+            Node {
+                min_height: px(ROW_HEIGHT),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(4),
+                padding: UiRect {
+                    left: px(ROW_PADDING),
+                    right: px(3),
+                    top: px(3),
+                    bottom: px(3),
+                },
+                border_radius: BorderRadius::all(px(4)),
+                margin: {UiRect::left(indent)},
+            }
+            Hovered
+            ThemeBackgroundColor(tokens::LISTROW_BG)
+            InheritableThemeTextColor(tokens::LISTROW_TEXT)
+            template(|_| Ok(InheritableFont {
+                font: FontSource::Families(fonts::SANS.into()),
+                font_size: size::SMALL_FONT,
+                weight: FontWeight::NORMAL,
+            }))
+            Children [
+                FeathersTreeItemToggle
+                TreeItemToggle
+                Node {
+                    width: px(12),
+                    height: px(12),
+                    display: Display::Flex,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                }
+                InheritableThemeTextColor(tokens::BUTTON_TEXT)
+                Children [
+                    @icon(icons::CHEVRON_RIGHT)
+                    FeathersTreeItemChevron
+                    --
+                    InspectorLeafDot
+                    Node {
+                        display: Display::None,
+                        width: px(4),
+                        height: px(4),
+                        border_radius: BorderRadius::all(px(2)),
+                    }
+                    ThemeBackgroundColor(tokens::TEXT_DIM)
+                    Pickable::IGNORE
+                ]
+                --
+                @row_label(label)
+            ]
+        ]
     }
 }
 
-fn entity_row(data: &EntityRowData, level: u32) -> impl Scene + use<> {
+fn entity_row(data: &EntityRowData, level: u32) -> Box<dyn Scene> {
     let inspected = data.inspected;
     let source = data.source;
     let expandable = data.expandable;
     let hidden = data.hidden;
     let text = data.label.text.clone();
-    bsn! {
-        template(move |_| Ok(InspectorEntityRow { inspected, source }))
-        @FeathersFlatTreeItem {
-            @expandable: {expandable},
-            @level: {level},
-            @label: bsn_list! {
-                @row_label(text)
-                ThemeTextColor({row_label_color(hidden)})
-            },
-        }
+    let indent = px(INDENT_STEP * level as f32);
+    let dot_display = if expandable {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    let label_color = row_label_color(hidden);
+    if let Some(eye_hidden) = data.eye {
+        let eye_image = if eye_hidden { EYE_CLOSED } else { EYE };
+        Box::new(bsn! {
+            template(move |_| Ok(InspectorEntityRow { inspected, source }))
+            FeathersTreeItem
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+            }
+            TreeItem {
+                expandable: {expandable},
+                level: {level},
+            }
+            Children [
+                FeathersTreeItemHeader
+                Node {
+                    min_height: px(ROW_HEIGHT),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                    padding: UiRect {
+                        left: px(ROW_PADDING),
+                        right: px(3),
+                        top: px(3),
+                        bottom: px(3),
+                    },
+                    border_radius: BorderRadius::all(px(4)),
+                    margin: {UiRect::left(indent)},
+                }
+                Hovered
+                ThemeBackgroundColor(tokens::LISTROW_BG)
+                InheritableThemeTextColor(tokens::LISTROW_TEXT)
+                template(|_| Ok(InheritableFont {
+                    font: FontSource::Families(fonts::SANS.into()),
+                    font_size: size::SMALL_FONT,
+                    weight: FontWeight::NORMAL,
+                }))
+                Children [
+                    FeathersTreeItemToggle
+                    TreeItemToggle
+                    Node {
+                        width: px(12),
+                        height: px(12),
+                        display: Display::Flex,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                    }
+                    InheritableThemeTextColor(tokens::BUTTON_TEXT)
+                    Children [
+                        @icon(icons::CHEVRON_RIGHT)
+                        FeathersTreeItemChevron
+                        --
+                        InspectorLeafDot
+                        Node {
+                            display: {dot_display},
+                            width: px(4),
+                            height: px(4),
+                            border_radius: BorderRadius::all(px(2)),
+                        }
+                        ThemeBackgroundColor(tokens::TEXT_DIM)
+                        Pickable::IGNORE
+                    ]
+                    --
+                    @row_label(text)
+                    ThemeTextColor({label_color})
+                    --
+                    @icon(eye_image)
+                    template(move |_| Ok(InspectorVisibilityToggle {
+                        inspected,
+                        hidden: eye_hidden,
+                    }))
+                    Node {
+                        margin: UiRect::left(Val::Auto),
+                        flex_shrink: 0.0,
+                    }
+                    on(toggle_visibility)
+                ]
+            ]
+        })
+    } else {
+        Box::new(bsn! {
+            template(move |_| Ok(InspectorEntityRow { inspected, source }))
+            FeathersTreeItem
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+            }
+            TreeItem {
+                expandable: {expandable},
+                level: {level},
+            }
+            Children [
+                FeathersTreeItemHeader
+                Node {
+                    min_height: px(ROW_HEIGHT),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                    padding: UiRect {
+                        left: px(ROW_PADDING),
+                        right: px(3),
+                        top: px(3),
+                        bottom: px(3),
+                    },
+                    border_radius: BorderRadius::all(px(4)),
+                    margin: {UiRect::left(indent)},
+                }
+                Hovered
+                ThemeBackgroundColor(tokens::LISTROW_BG)
+                InheritableThemeTextColor(tokens::LISTROW_TEXT)
+                template(|_| Ok(InheritableFont {
+                    font: FontSource::Families(fonts::SANS.into()),
+                    font_size: size::SMALL_FONT,
+                    weight: FontWeight::NORMAL,
+                }))
+                Children [
+                    FeathersTreeItemToggle
+                    TreeItemToggle
+                    Node {
+                        width: px(12),
+                        height: px(12),
+                        display: Display::Flex,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                    }
+                    InheritableThemeTextColor(tokens::BUTTON_TEXT)
+                    Children [
+                        @icon(icons::CHEVRON_RIGHT)
+                        FeathersTreeItemChevron
+                        --
+                        InspectorLeafDot
+                        Node {
+                            display: {dot_display},
+                            width: px(4),
+                            height: px(4),
+                            border_radius: BorderRadius::all(px(2)),
+                        }
+                        ThemeBackgroundColor(tokens::TEXT_DIM)
+                        Pickable::IGNORE
+                    ]
+                    --
+                    @row_label(text)
+                    ThemeTextColor({label_color})
+                ]
+            ]
+        })
     }
 }
 
@@ -1307,44 +1463,6 @@ fn row_label_color(hidden: bool) -> ThemeToken {
     }
 }
 
-/// Fits the header line of `row` to the compact tree layout, and adds the dot shown while it has
-/// no children.
-fn style_row(world: &mut World, row: Entity, expandable: bool) {
-    if let Some(header) = child_with::<FeathersTreeItemHeader>(world, row) {
-        if let Some(mut node) = world.get_mut::<Node>(header) {
-            node.min_height = px(ROW_HEIGHT);
-            node.padding.top = px(3);
-            node.padding.bottom = px(3);
-            node.padding.right = px(3);
-            node.border_radius = BorderRadius::all(px(4));
-        }
-        world.entity_mut(header).insert(InheritableFont {
-            font: FontSource::Families(fonts::SANS.into()),
-            font_size: size::SMALL_FONT,
-            weight: FontWeight::NORMAL,
-        });
-        if let Some(toggle) = child_with::<FeathersTreeItemToggle>(world, header) {
-            world.spawn((
-                InspectorLeafDot,
-                Node {
-                    display: if expandable {
-                        Display::None
-                    } else {
-                        Display::Flex
-                    },
-                    width: px(4),
-                    height: px(4),
-                    border_radius: BorderRadius::all(px(2)),
-                    ..Default::default()
-                },
-                ThemeBackgroundColor(tokens::TEXT_DIM),
-                Pickable::IGNORE,
-                ChildOf(toggle),
-            ));
-        }
-    }
-}
-
 /// Shows or hides the [`InspectorLeafDot`] of `row`.
 fn show_leaf_dot(world: &mut World, row: Entity, show: bool) {
     let Some(dot) = child_with::<FeathersTreeItemHeader>(world, row)
@@ -1361,31 +1479,33 @@ fn show_leaf_dot(world: &mut World, row: Entity, show: bool) {
     }
 }
 
-/// Draws each [`InspectorTreeGuide`] segment in the accent color while one of the rows sharing
-/// its parent scope is selected.
+/// Reconciles container-level [`InspectorTreeGuide`] vertical run overlays and highlights the
+/// guide sharing the selected row's parent scope.
 pub fn update_tree_guides(
     changed: Query<
         (),
         Or<(
-            Added<InspectorTreeGuide>,
             Added<Selected>,
             Changed<SelectedTreeItem>,
             Changed<TreeItem>,
+            Changed<FlatTreeViewport>,
             (With<TreeItemChildren>, Changed<Children>),
         )>,
     >,
-    trees: Query<Entity, With<InspectorTreeView>>,
+    trees: Query<(Entity, Option<&FlatTreeViewport>), With<InspectorTreeView>>,
     children: Query<&Children>,
     containers: Query<(), With<TreeItemChildren>>,
     rows: Query<(&TreeItem, Has<Selected>)>,
-    guides: Query<(&InspectorTreeGuide, &ThemeBackgroundColor)>,
+    mut guides: Query<(&mut InspectorTreeGuide, &mut Node, &ThemeBackgroundColor)>,
     mut commands: Commands,
 ) {
     if changed.is_empty() {
         return;
     }
 
-    for tree in &trees {
+    let row_stride = ROW_HEIGHT + 2.0;
+
+    for (tree, viewport) in &trees {
         let container = children
             .get(tree)
             .ok()
@@ -1395,52 +1515,116 @@ pub fn update_tree_guides(
             continue;
         };
 
-        let flat_rows: Vec<(Entity, u32, bool)> = container_children
-            .iter()
-            .copied()
-            .filter_map(|child| {
-                let (item, selected) = rows.get(child).ok()?;
-                Some((child, item.level, selected))
-            })
-            .collect();
+        let mut flat_rows: Vec<(u32, bool)> = Vec::new();
+        let mut existing_guides: Vec<Entity> = Vec::new();
+        for child in container_children.iter().copied() {
+            if let Ok((item, selected)) = rows.get(child) {
+                flat_rows.push((item.level, selected));
+            } else if guides.contains(child) {
+                existing_guides.push(child);
+            }
+        }
 
         let mut active_guide_level: Option<(usize, usize, u32)> = None;
-        if let Some((sel_idx, &(_, sel_level, _))) =
-            flat_rows.iter().enumerate().find(|(_, (_, _, sel))| *sel)
+        if let Some((sel_idx, &(sel_level, _))) =
+            flat_rows.iter().enumerate().find(|(_, (_, sel))| *sel)
             && sel_level > 0
         {
             let parent_level = sel_level - 1;
             let mut start = sel_idx;
-            while start > 0 && flat_rows[start - 1].1 > parent_level {
+            while start > 0 && flat_rows[start - 1].0 > parent_level {
                 start -= 1;
             }
             let mut end = sel_idx;
-            while end + 1 < flat_rows.len() && flat_rows[end + 1].1 > parent_level {
+            while end + 1 < flat_rows.len() && flat_rows[end + 1].0 > parent_level {
                 end += 1;
             }
             active_guide_level = Some((start, end, parent_level));
         }
 
-        for (idx, &(row, _, _)) in flat_rows.iter().enumerate() {
-            let Ok(row_children) = children.get(row) else {
-                continue;
-            };
-            for child in row_children.iter().copied() {
-                let Ok((guide, color)) = guides.get(child) else {
-                    continue;
-                };
-                let highlighted = active_guide_level.is_some_and(|(start, end, level)| {
-                    idx >= start && idx <= end && guide.level == level
-                });
-                let token = if highlighted {
-                    tokens::TREE_GUIDE_SELECTED
+        // Build contiguous vertical guide runs in a single O(R) pass.
+        let mut runs: Vec<(u32, usize, usize, bool)> = Vec::new();
+        let mut open: Vec<(u32, usize)> = Vec::new();
+        for (idx, &(row_level, _)) in flat_rows.iter().enumerate() {
+            while let Some(&(lvl, start)) = open.last() {
+                if lvl >= row_level {
+                    open.pop();
+                    let end = idx - 1;
+                    let active = active_guide_level.is_some_and(|(a_start, a_end, a_lvl)| {
+                        a_lvl == lvl && start <= a_end && end >= a_start
+                    });
+                    runs.push((lvl, start, end, active));
                 } else {
-                    tokens::TREE_GUIDE
-                };
-                if color.0 != token {
-                    commands.entity(child).insert(ThemeBackgroundColor(token));
+                    break;
                 }
             }
+            let next_lvl = open.last().map_or(0, |&(lvl, _)| lvl + 1);
+            for lvl in next_lvl..row_level {
+                open.push((lvl, idx));
+            }
+        }
+        let last_idx = flat_rows.len().saturating_sub(1);
+        while let Some((lvl, start)) = open.pop() {
+            let active = active_guide_level.is_some_and(|(a_start, a_end, a_lvl)| {
+                a_lvl == lvl && start <= a_end && last_idx >= a_start
+            });
+            runs.push((lvl, start, last_idx, active));
+        }
+
+        let top_offset = viewport
+            .map(|v| v.spacer_heights(v.total_rows).0)
+            .unwrap_or(0.0);
+
+        for (i, &(level, start, end, active)) in runs.iter().enumerate() {
+            let left = px(INDENT_STEP * level as f32 + ROW_PADDING + 0.5 * (TOGGLE_WIDTH - GUIDE_WIDTH));
+            let top = px(top_offset + start as f32 * row_stride);
+            let height = px((end - start + 1) as f32 * row_stride);
+            let token = if active {
+                tokens::TREE_GUIDE_SELECTED
+            } else {
+                tokens::TREE_GUIDE
+            };
+
+            if let Some(&guide_entity) = existing_guides.get(i) {
+                if let Ok((mut guide, mut node, color)) = guides.get_mut(guide_entity) {
+                    if guide.level != level {
+                        guide.level = level;
+                    }
+                    if node.left != left {
+                        node.left = left;
+                    }
+                    if node.top != top {
+                        node.top = top;
+                    }
+                    if node.height != height {
+                        node.height = height;
+                    }
+                    if color.0 != token {
+                        commands
+                            .entity(guide_entity)
+                            .insert(ThemeBackgroundColor(token));
+                    }
+                }
+            } else {
+                commands.spawn((
+                    InspectorTreeGuide { level },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top,
+                        left,
+                        width: px(GUIDE_WIDTH),
+                        height,
+                        ..Default::default()
+                    },
+                    ThemeBackgroundColor(token),
+                    Pickable::IGNORE,
+                    ChildOf(container),
+                ));
+            }
+        }
+
+        for &extra in existing_guides.iter().skip(runs.len()) {
+            commands.entity(extra).try_despawn();
         }
     }
 }
@@ -2812,18 +2996,18 @@ mod tests {
 
     #[test]
     fn the_guide_beside_the_selected_row_uses_the_accent_color() {
-        let (mut app, _) = tree_app();
+        let (mut app, tree) = tree_app();
         let parent = app.world_mut().spawn(Name::new("Parent")).id();
         let child = app.world_mut().spawn(ChildOf(parent)).id();
         app.update();
         sync(&mut app);
         expand(&mut app, parent);
 
+        let container = rows_container(app.world(), tree);
         let guide = |app: &App| {
-            let child_row = row_of(app, child);
             let guide = app
                 .world()
-                .get::<Children>(child_row)
+                .get::<Children>(container)
                 .unwrap()
                 .iter()
                 .copied()
