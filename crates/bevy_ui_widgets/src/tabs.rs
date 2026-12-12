@@ -281,7 +281,8 @@ pub struct TabPlugin;
 
 impl Plugin for TabPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<TabDragGestures>()
+        app.register_type::<crate::ValueChange<Option<Entity>>>()
+            .init_resource::<TabDragGestures>()
             .init_resource::<HoverMap>()
             .init_resource::<UiScale>()
             .add_observer(tablist_on_click)

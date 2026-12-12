@@ -124,7 +124,8 @@ pub struct TreePlugin;
 
 impl Plugin for TreePlugin {
     fn build(&self, app: &mut App) {
-        app.add_observer(tree_view_on_click)
+        app.register_type::<crate::ValueChange<Option<Entity>>>()
+            .add_observer(tree_view_on_click)
             .add_observer(tree_item_on_key_input)
             .add_systems(
                 PostUpdate,
