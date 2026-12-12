@@ -1,3 +1,4 @@
+use crate::{MenuFocusSystem, ValueChange};
 use accesskit::Role;
 use bevy_a11y::AccessibilityNode;
 use bevy_app::{App, Plugin, PostUpdate};
@@ -124,7 +125,7 @@ pub struct TreePlugin;
 
 impl Plugin for TreePlugin {
     fn build(&self, app: &mut App) {
-        app.register_type::<crate::ValueChange<Option<Entity>>>()
+        app.register_type::<ValueChange<Option<Entity>>>()
             .add_observer(tree_view_on_click)
             .add_observer(tree_item_on_key_input)
             .add_systems(
@@ -135,7 +136,7 @@ impl Plugin for TreePlugin {
                     update_tree_view_derived_state,
                 )
                     .chain()
-                    .after(crate::MenuFocusSystem)
+                    .after(MenuFocusSystem)
                     .before(InputFocusSystems::FocusChangeEvents)
                     .before(UiSystems::Content),
             );
@@ -144,7 +145,7 @@ impl Plugin for TreePlugin {
 
 /// Observer that applies row selection requests to [`SelectedTreeItem`].
 pub fn tree_view_self_update(
-    change: On<crate::ValueChange<Option<Entity>>>,
+    change: On<ValueChange<Option<Entity>>>,
     trees: Query<(), With<TreeView>>,
     mut commands: Commands,
 ) {
@@ -307,7 +308,7 @@ fn request_selection(
     commands: &mut Commands,
 ) {
     if view.selection == TreeSelectionMode::Single && selection.0 != Some(item) {
-        commands.trigger(crate::ValueChange::<Option<Entity>> {
+        commands.trigger(ValueChange::<Option<Entity>> {
             source: tree,
             value: Some(item),
             is_final: true,
@@ -739,8 +740,7 @@ mod tests {
         .init_resource::<ExpandRequests>()
         .init_resource::<Activations>()
         .add_observer(
-            |change: On<crate::ValueChange<Option<Entity>>>,
-             mut requests: ResMut<SelectionRequests>| {
+            |change: On<ValueChange<Option<Entity>>>, mut requests: ResMut<SelectionRequests>| {
                 requests.0.push((change.source, change.value));
             },
         )
