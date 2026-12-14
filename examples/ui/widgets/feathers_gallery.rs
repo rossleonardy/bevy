@@ -1,7 +1,7 @@
 //! This example shows off the various Bevy Feathers widgets.
 
 use bevy::{
-    color::{palettes, Luminance},
+    color::palettes,
     ecs::template::OptionTemplate,
     feathers::{
         constants::{fonts, icons},
@@ -12,7 +12,7 @@ use bevy::{
         font_styles::InheritableFont,
         palette,
         rounded_corners::RoundedCorners,
-        theme::{ThemeBackgroundColor, ThemeBorderColor, ThemeProps, UiTheme},
+        theme::{ThemeBackgroundColor, ThemeBorderColor, UiTheme},
         tokens, FeathersPlugins,
     },
     input_focus::{tab_navigation::TabGroup, AutoFocus, InputFocus},
@@ -26,12 +26,78 @@ use bevy::{
         radio_self_update, slider_self_update, split_pane_self_update, tablist_self_update,
         tree_view_expand_self_update, tree_view_self_update, Activate, ActivateOnPress,
         ControlOrientation, DragOverlayRoot, NumericRange, NumericValue, RadioGroup, RequestClose,
-        SelectedTab, SliderPrecision, SliderStep, SliderValue, Tab, TabDragMode, TabLocked,
-        TabMoved, TreeItemExpandChange, ValueChange,
+        ScrollArea, SelectedTab, SliderPrecision, SliderStep, SliderValue, Tab, TabDragMode,
+        TabLocked, TabMoved, TreeItemExpandChange, ValueChange,
     },
     window::SystemCursorIcon,
 };
 use std::sync::Arc;
+
+/// Logical sections in the Feathers widget gallery.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Default)]
+enum GallerySection {
+    #[default]
+    ButtonsAndMenus,
+    SelectionAndToggles,
+    SlidersAndNumbers,
+    Colors,
+    ListsAndTrees,
+    ContainersAndLayout,
+}
+
+impl GallerySection {
+    const ALL: [Self; 6] = [
+        Self::ButtonsAndMenus,
+        Self::SelectionAndToggles,
+        Self::SlidersAndNumbers,
+        Self::Colors,
+        Self::ListsAndTrees,
+        Self::ContainersAndLayout,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::ButtonsAndMenus => "Buttons, Menus & Dialogs",
+            Self::SelectionAndToggles => "Selection & Toggles",
+            Self::SlidersAndNumbers => "Sliders & Numeric Inputs",
+            Self::Colors => "Colors",
+            Self::ListsAndTrees => "Lists & Trees",
+            Self::ContainersAndLayout => "Containers & Layout",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    fn prev(self) -> Self {
+        let len = Self::ALL.len();
+        Self::ALL[(self.index() + len - 1) % len]
+    }
+
+    fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+}
+
+/// Tracks the active gallery section and whether all sections are shown at once.
+#[derive(Resource, Default)]
+struct GalleryState {
+    active: GallerySection,
+    show_all: bool,
+}
+
+/// Marker for the section title text in the top navigation bar.
+#[derive(Component, Clone, Copy, Default)]
+struct GalleryTitle;
+
+/// Marker for the "All" toggle button in the top navigation bar.
+#[derive(Component, Clone, Copy, Default)]
+struct GalleryExpandButton;
+
+/// Marker for per-section headings shown when all sections are expanded.
+#[derive(Component, Clone, Copy, Default)]
+struct GallerySectionHeading;
 
 /// A struct to hold the state of various widgets shown in the demo.
 #[derive(Resource)]
@@ -87,6 +153,7 @@ fn main() {
     App::new()
         .add_plugins((DefaultPlugins, FeathersPlugins))
         .insert_resource(UiTheme(create_dark_theme()))
+        .init_resource::<GalleryState>()
         .insert_resource(DemoWidgetStates {
             rgb_color: palettes::tailwind::EMERALD_800.with_alpha(0.7),
             hsl_color: palettes::tailwind::AMBER_800.into(),
@@ -95,7 +162,7 @@ fn main() {
             vec3_prop: Vec3::new(10.1, 7.124, 100.0),
         })
         .add_systems(Startup, scene.spawn())
-        .add_systems(Update, update_colors)
+        .add_systems(Update, (sync_gallery_view, update_colors))
         .run();
 }
 
@@ -103,32 +170,218 @@ fn scene() -> impl SceneList {
     bsn_list! {
         Camera2d
         --
-        @demo_root()
+        @gallery_root()
     }
 }
 
-fn demo_root() -> impl Scene {
+fn gallery_root() -> impl Scene {
     bsn! {
         Node {
             width: percent(100),
             height: percent(100),
-            align_items: AlignItems::Start,
-            justify_content: JustifyContent::Start,
             display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            column_gap: px(8),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            justify_content: JustifyContent::Start,
         }
         TabGroup
         DragOverlayRoot
         ThemeBackgroundColor(tokens::WINDOW_BG)
         Children [
-            @demo_column_1()
+            @navigation_bar()
             --
-            @demo_column_2()
-            --
-            @demo_column_3()
+            @gallery_content()
         ]
     }
+}
+
+fn navigation_bar() -> impl Scene {
+    let initial_title = format!(
+        "{} (1 / {})",
+        GallerySection::default().title(),
+        GallerySection::ALL.len()
+    );
+
+    bsn! {
+        Node {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            column_gap: px(8),
+            padding: UiRect::axes(px(12), px(8)),
+            border: UiRect::bottom(px(1)),
+        }
+        ThemeBackgroundColor(tokens::PANE_HEADER_BG)
+        ThemeBorderColor(tokens::PANE_HEADER_BORDER)
+        Children [
+            @FeathersButton {
+                @caption: bsn! { @caption("<") },
+            }
+            AccessibleLabel("Previous Section")
+            on(|_: On<Activate>, mut state: ResMut<GalleryState>| {
+                state.show_all = false;
+                state.active = state.active.prev();
+            })
+            --
+            @label(initial_title)
+            GalleryTitle
+            TextLayout::justify(Justify::Center)
+            Node {
+                width: px(240),
+            }
+            --
+            @FeathersButton {
+                @caption: bsn! { @caption(">") },
+            }
+            AccessibleLabel("Next Section")
+            on(|_: On<Activate>, mut state: ResMut<GalleryState>| {
+                state.show_all = false;
+                state.active = state.active.next();
+            })
+            --
+            @FeathersButton {
+                @caption: bsn! { @caption("All") },
+            }
+            GalleryExpandButton
+            AccessibleLabel("Show All Sections")
+            on(|_: On<Activate>, mut state: ResMut<GalleryState>| {
+                state.show_all = !state.show_all;
+            })
+        ]
+    }
+}
+
+fn gallery_content() -> impl Scene {
+    bsn! {
+        Node {
+            flex_grow: 1.0,
+            min_height: px(0),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            padding: UiRect::right(px(10)),
+        }
+        Children [
+            #gallery_scroll
+            Node {
+                flex_grow: 1.0,
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::Start,
+                justify_content: JustifyContent::Center,
+                padding: px(12),
+                column_gap: px(16),
+                row_gap: px(16),
+                overflow: Overflow::scroll_y(),
+            }
+            ScrollArea
+            Children [
+                @buttons_and_menus_section()
+                --
+                @selection_and_toggles_section()
+                --
+                @sliders_and_numbers_section()
+                --
+                @colors_section()
+                --
+                @lists_and_trees_section()
+                --
+                @containers_and_layout_section()
+            ]
+            --
+            @FeathersScrollbar {
+                @target: #gallery_scroll,
+                @orientation: {ControlOrientation::Vertical},
+            }
+            Node {
+                position_type: PositionType::Absolute,
+                right: px(2),
+                top: px(4),
+                bottom: px(4),
+                width: px(6),
+            }
+        ]
+    }
+}
+
+fn gallery_section(section: GallerySection, width: Val, contents: impl SceneList) -> impl Scene {
+    let initial_display = if section == GallerySection::default() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+
+    bsn! {
+        section
+        Node {
+            display: initial_display,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            justify_content: JustifyContent::Start,
+            row_gap: px(8),
+            width: {width},
+            padding: px(8),
+            margin: UiRect::vertical(Val::Auto),
+        }
+        Children [
+            @label(section.title())
+            GallerySectionHeading
+            Node {
+                display: Display::None,
+            }
+            --
+            {contents}
+        ]
+    }
+}
+
+fn sync_gallery_view(
+    state: Res<GalleryState>,
+    mut sections: Query<(&GallerySection, &mut Node), Without<GallerySectionHeading>>,
+    mut headings: Query<&mut Node, With<GallerySectionHeading>>,
+    mut title: Single<&mut Text, With<GalleryTitle>>,
+    mut expand_button: Single<&mut ButtonVariant, With<GalleryExpandButton>>,
+) {
+    if !state.is_changed() {
+        return;
+    }
+
+    for (section, mut node) in &mut sections {
+        node.display = if state.show_all || *section == state.active {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        node.margin = if state.show_all {
+            UiRect::ZERO
+        } else {
+            UiRect::vertical(Val::Auto)
+        };
+    }
+
+    for mut heading_node in &mut headings {
+        heading_node.display = if state.show_all {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+
+    title.0 = if state.show_all {
+        "All Sections".to_string()
+    } else {
+        format!(
+            "{} ({} / {})",
+            state.active.title(),
+            state.active.index() + 1,
+            GallerySection::ALL.len()
+        )
+    };
+
+    **expand_button = ButtonVariant::selected(state.show_all);
 }
 
 #[derive(Component, Debug, Clone, Default, PartialEq)]
@@ -182,7 +435,7 @@ impl Months {
     }
 }
 
-fn demo_column_1() -> impl Scene {
+fn buttons_and_menus_section() -> impl Scene {
     // Lazily-constructed menu popup
     let popup: Arc<dyn Fn() -> Box<dyn Scene> + Sync + Send> = Arc::new(|| {
         Box::new(bsn! {
@@ -228,18 +481,10 @@ fn demo_column_1() -> impl Scene {
         })
     });
 
-    bsn! {
-        Node {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Stretch,
-            justify_content: JustifyContent::Start,
-            padding: px(8),
-            row_gap: px(8),
-            width: percent(30),
-            min_width: px(200),
-        }
-        Children [
+    gallery_section(
+        GallerySection::ButtonsAndMenus,
+        px(380),
+        bsn_list! {
             Node {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
@@ -347,52 +592,6 @@ fn demo_column_1() -> impl Scene {
                 ]
             ]
             --
-            @FeathersSelect {
-                @options: list_rows_from_strings([
-                    "One",
-                    "Two",
-                    "Three",
-                ], Some(0)),
-            }
-            Node {
-                flex_grow: 1.0,
-            }
-            on(|change: On<ValueChange<Entity>>, q_options: Query<&OptionIndex>| {
-                let Ok(option) = q_options.get(change.value) else {
-                    info!("Select changed, not sure");
-                    return;
-                };
-                info!("Select changed to index {}", option.0);
-            })
-            --
-            @FeathersSelect {
-                @options: {
-                    Box::new(
-                        Months::ALL
-                            .into_iter()
-                            .map(|m| -> Box<dyn SceneList> {
-                                let label = m.to_str();
-                                if m == Months::default() {
-                                    bsn! { @FeathersListRow Selected m Children [ @caption(label) ] }.into()
-                                } else {
-                                    bsn! { @FeathersListRow m Children [ @caption(label) ] }.into()
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    ) as Box<dyn SceneList>
-                },
-                @max_visible: 6,
-            }
-            Node {
-                flex_grow: 1.0,
-            }
-            on(|change: On<ValueChange<Entity>>, q_months: Query<&Months>| {
-                let Ok(month) = q_months.get(change.value) else {
-                    return;
-                };
-                info!("Select changed to {:?}", month);
-            })
-            --
             Node {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
@@ -485,30 +684,60 @@ fn demo_column_1() -> impl Scene {
                 DemoDialogToggle
                 on(toggle_demo_dialog)
             ]
-            --
-            Node {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Start,
-                column_gap: px(8),
+        },
+    )
+}
+
+fn selection_and_toggles_section() -> impl Scene {
+    gallery_section(
+        GallerySection::SelectionAndToggles,
+        px(360),
+        bsn_list! {
+            @FeathersSelect {
+                @options: list_rows_from_strings([
+                    "One",
+                    "Two",
+                    "Three",
+                ], Some(0)),
             }
-            Children [
-                @label("Dark mode:")
-                --
-                @FeathersToggleSwitch
-                DemoDialogToggle
-                Checked
-                on(|change: On<ValueChange<bool>>, mut commands: Commands| {
-                    if change.value {
-                        commands.entity(change.source).insert(Checked);
-                        commands.insert_resource(UiTheme(create_dark_theme()));
-                    } else {
-                        commands.entity(change.source).remove::<Checked>();
-                        commands.insert_resource(UiTheme(create_light_theme()));
-                    }
-                })
-            ]
+            Node {
+                flex_grow: 1.0,
+            }
+            on(|change: On<ValueChange<Entity>>, q_options: Query<&OptionIndex>| {
+                let Ok(option) = q_options.get(change.value) else {
+                    info!("Select changed, not sure");
+                    return;
+                };
+                info!("Select changed to index {}", option.0);
+            })
+            --
+            @FeathersSelect {
+                @options: {
+                    Box::new(
+                        Months::ALL
+                            .into_iter()
+                            .map(|m| -> Box<dyn SceneList> {
+                                let label = m.to_str();
+                                if m == Months::default() {
+                                    bsn! { @FeathersListRow Selected m Children [ @caption(label) ] }.into()
+                                } else {
+                                    bsn! { @FeathersListRow m Children [ @caption(label) ] }.into()
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    ) as Box<dyn SceneList>
+                },
+                @max_visible: 6,
+            }
+            Node {
+                flex_grow: 1.0,
+            }
+            on(|change: On<ValueChange<Entity>>, q_months: Query<&Months>| {
+                let Ok(month) = q_months.get(change.value) else {
+                    return;
+                };
+                info!("Select changed to {:?}", month);
+            })
             --
             @FeathersCheckbox {
                 @caption: bsn! { @caption("Checkbox") }
@@ -517,11 +746,13 @@ fn demo_column_1() -> impl Scene {
             AccessibleLabel("Checkbox Example")
             on(|change: On<ValueChange<bool>>, query: Query<Entity, With<DemoDisabledButton>>, mut commands: Commands| {
                 info!("Checkbox clicked!");
-                let mut button = commands.entity(query.single().unwrap());
-                if change.value {
-                    button.insert(InteractionDisabled);
-                } else {
-                    button.remove::<InteractionDisabled>();
+                if let Ok(button_ent) = query.single() {
+                    let mut button = commands.entity(button_ent);
+                    if change.value {
+                        button.insert(InteractionDisabled);
+                    } else {
+                        button.remove::<InteractionDisabled>();
+                    }
                 }
                 let mut checkbox = commands.entity(change.source);
                 if change.value {
@@ -620,6 +851,16 @@ fn demo_column_1() -> impl Scene {
                 --
                 @FeathersDisclosureToggle on(checkbox_self_update)
             ]
+        },
+    )
+}
+
+fn sliders_and_numbers_section() -> impl Scene {
+    gallery_section(
+        GallerySection::SlidersAndNumbers,
+        px(360),
+        bsn_list! {
+            @label_small("Slider")
             --
             @FeathersSlider {
                 @max: 100.0,
@@ -629,6 +870,148 @@ fn demo_column_1() -> impl Scene {
             SliderPrecision(2)
             on(slider_self_update)
             --
+            @label_small("Scalar property")
+            --
+            @FeathersNumberInput
+            DemoScalarField
+            NumberInputPrecision(2)
+            HardLimit::f32(0.0..=100.0)
+            Node {
+                flex_grow: 1.0,
+                max_width: px(100),
+            }
+            on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
+                states.scalar_prop = value_change.value;
+            })
+            --
+            @label_small("Scalar property (copy)")
+            --
+            @FeathersNumberInput
+            DemoScalarField
+            NumberInputPrecision(4)
+            Node {
+                flex_grow: 1.0,
+                max_width: px(100),
+            }
+            on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
+                states.scalar_prop = value_change.value;
+            })
+            --
+            @label_small("Vec3 property")
+            --
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                column_gap: px(6),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+            }
+            Children [
+                @FeathersNumberInput {
+                    @sigil_color: tokens::TEXT_INPUT_X_AXIS,
+                    @label_text: "X",
+                }
+                NumberInputPrecision(2)
+                DemoVec3Field::X
+                Node {
+                    flex_grow: 1.0,
+                }
+                BorderColor::all(palette::X_AXIS)
+                on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
+                    states.vec3_prop.x = value_change.value;
+                })
+                --
+                @FeathersNumberInput {
+                    @sigil_color: tokens::TEXT_INPUT_Y_AXIS,
+                    @label_text: "Y",
+                }
+                NumberInputPrecision(2)
+                DemoVec3Field::Y
+                Node {
+                    flex_grow: 1.0,
+                }
+                on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
+                    states.vec3_prop.y = value_change.value;
+                })
+                --
+                @FeathersNumberInput {
+                    @sigil_color: tokens::TEXT_INPUT_Z_AXIS,
+                    @label_text: "Z",
+                }
+                NumberInputPrecision(2)
+                DemoVec3Field::Z
+                Node {
+                    flex_grow: 1.0,
+                }
+                on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
+                    states.vec3_prop.z = value_change.value;
+                })
+            ]
+            --
+            @label_small("Color property (disabled)")
+            --
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                column_gap: px(6),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+            }
+            Children [
+                @FeathersNumberInput {
+                    @sigil_color: tokens::TEXT_INPUT_X_AXIS,
+                    @label_text: "R",
+                }
+                InteractionDisabled
+                NumberInputPrecision(2)
+                HardLimit(NumericRange::F32(0.0..=1.0))
+                Node {
+                    flex_grow: 1.0,
+                }
+                BorderColor::all(palette::X_AXIS)
+                --
+                @FeathersNumberInput {
+                    @sigil_color: tokens::TEXT_INPUT_Y_AXIS,
+                    @label_text: "G",
+                }
+                InteractionDisabled
+                NumberInputPrecision(2)
+                HardLimit(NumericRange::F32(0.0..=1.0))
+                Node {
+                    flex_grow: 1.0,
+                }
+                --
+                @FeathersNumberInput {
+                    @sigil_color: tokens::TEXT_INPUT_Z_AXIS,
+                    @label_text: "B",
+                }
+                InteractionDisabled
+                NumberInputPrecision(2)
+                HardLimit(NumericRange::F32(0.0..=1.0))
+                Node {
+                    flex_grow: 1.0,
+                }
+                --
+                @FeathersNumberInput {
+                    @sigil_color: tokens::TEXT_INPUT_W_AXIS,
+                    @label_text: "A",
+                }
+                InteractionDisabled
+                NumberInputPrecision(2)
+                HardLimit(NumericRange::F32(0.0..=1.0))
+                Node {
+                    flex_grow: 1.0,
+                }
+            ]
+        },
+    )
+}
+
+fn colors_section() -> impl Scene {
+    gallery_section(
+        GallerySection::Colors,
+        px(360),
+        bsn_list! {
             Node {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
@@ -643,7 +1026,7 @@ fn demo_column_1() -> impl Scene {
                 --
                 @FeathersTextInputContainer
                 Node {
-                    flex_grow: 0.
+                    flex_grow: 0.,
                     padding: { px(4).left() },
                 }
                 Children [
@@ -789,23 +1172,136 @@ fn demo_column_1() -> impl Scene {
             on(|change: On<ValueChange<f32>>, mut color: ResMut<DemoWidgetStates>| {
                 color.okhsl_color.lightness = change.value;
             })
-        ]
-    }
+            --
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+            }
+            Children [
+                @label("Armor Tint")
+                --
+                @FeathersColorInput
+                ColorInputValue(palettes::tailwind::AMBER_600)
+                on(color_input_self_update)
+            ]
+            --
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+            }
+            Children [
+                @label("Skin Color")
+                --
+                @FeathersColorInput
+                ColorInputValue(palettes::tailwind::BLUE_800)
+                on(color_input_self_update)
+            ]
+        },
+    )
 }
 
-fn demo_column_2() -> impl Scene {
-    bsn! {
-        Node {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Stretch,
-            justify_content: JustifyContent::Start,
-            padding: px(8),
-            row_gap: px(8),
-            width: percent(30),
-            min_width: px(360),
-        }
-        Children [
+fn lists_and_trees_section() -> impl Scene {
+    gallery_section(
+        GallerySection::ListsAndTrees,
+        px(360),
+        bsn_list! {
+            @subpane() Children [
+                @subpane_header() Children [
+                    @caption("List")
+                ]
+                --
+                @subpane_body() Children [
+                    @FeathersListView {
+                        @rows: bsn_list! {
+                            @FeathersListRow Children [ @caption("First World") ]
+                            --
+                            @FeathersListRow Selected Children [ @caption("Second Nature") ]
+                            --
+                            @FeathersListRow Children [ @caption("Third Degree") ]
+                            --
+                            @FeathersListRow InteractionDisabled Children [ @caption("Fourth Wall") ]
+                            --
+                            @FeathersListRow Children [ @caption("Fifth Column") ]
+                            --
+                            @FeathersListRow Children [ @caption("Sixth Sense") ]
+                            --
+                            @FeathersListRow Children [ @caption("Seventh Heaven") ]
+                            --
+                            @FeathersListRow Children [ @caption("Eighth Wonder") ]
+                            --
+                            @FeathersListRow Children [ @caption("Ninth Inning") ]
+                            --
+                            @FeathersListRow Children [ @caption("Tenth Amendment") ]
+                            --
+                            @FeathersListRow Children [ @caption("Eleventh Hour") ]
+                            --
+                            @FeathersListRow Children [ @caption("Twelfth Night") ]
+                        }
+                    }
+                    Node {
+                        max_height: px(160)
+                    }
+                    on(listbox_update_selection)
+                ]
+            ]
+            --
+            @subpane() Children [
+                @subpane_header() Children [
+                    @caption("Tree")
+                ]
+                --
+                @subpane_body() Children [
+                    @FeathersTreeView {
+                        @selected: OptionTemplate::Some(#camera_row),
+                        @rows: bsn_list! {
+                            #camera_row
+                            @FeathersTreeItem {
+                                @label: bsn_list! { @caption("Camera") },
+                            }
+                            --
+                            @FeathersTreeItem {
+                                @expandable: true,
+                                @label: bsn_list! { @caption("Scene") },
+                                @children: bsn_list! {
+                                    @FeathersTreeItem {
+                                        @label: bsn_list! { @caption("Ground") },
+                                    }
+                                    --
+                                    @FeathersTreeItem {
+                                        @label: bsn_list! { @caption("Player") },
+                                    }
+                                },
+                            }
+                            Expanded
+                            --
+                            @FeathersTreeItem {
+                                @expandable: true,
+                                @label: bsn_list! { @caption("Assets") },
+                            }
+                            DemoLazyBranch
+                        }
+                    }
+                    Node {
+                        max_height: px(160)
+                    }
+                    on(tree_view_self_update)
+                    on(tree_view_expand_self_update)
+                    on(populate_demo_branch)
+                ]
+            ]
+        },
+    )
+}
+
+fn containers_and_layout_section() -> impl Scene {
+    gallery_section(
+        GallerySection::ContainersAndLayout,
+        px(420),
+        bsn_list! {
             @pane() Children [
                 @pane_header() Children [
                     @FeathersToolButton {
@@ -865,187 +1361,12 @@ fn demo_column_2() -> impl Scene {
                                     @caption("Group")
                                 ]
                                 --
-                                @group_body()
-                                Children [
+                                @group_body() Children [
                                     @label("A standard group")
-                                    --
-                                    @label_small("Scalar property")
-                                    --
-                                    @FeathersNumberInput
-                                    DemoScalarField
-                                    NumberInputPrecision(2)
-                                    HardLimit::f32(0.0..=100.0)
-                                    Node {
-                                        flex_grow: 1.0,
-                                        max_width: px(100),
-                                    }
-                                    on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
-                                        states.scalar_prop = value_change.value;
-                                    })
-                                    --
-                                    @label_small("Scalar property (copy)")
-                                    --
-                                    @FeathersNumberInput
-                                    DemoScalarField
-                                    NumberInputPrecision(4)
-                                    Node {
-                                        flex_grow: 1.0,
-                                        max_width: px(100),
-                                    }
-                                    on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
-                                        states.scalar_prop = value_change.value;
-                                    })
-                                    --
-                                    @label_small("Vec3 property")
-                                    --
-                                    Node {
-                                        display: Display::Flex,
-                                        flex_direction: FlexDirection::Row,
-                                        column_gap: px(6),
-                                        align_items: AlignItems::Center,
-                                        justify_content: JustifyContent::SpaceBetween,
-                                    }
-                                    Children [
-                                        @FeathersNumberInput {
-                                            @sigil_color: tokens::TEXT_INPUT_X_AXIS,
-                                            @label_text: "X",
-                                        }
-                                        NumberInputPrecision(2)
-                                        DemoVec3Field::X
-                                        Node {
-                                            flex_grow: 1.0,
-                                        }
-                                        BorderColor::all(palette::X_AXIS)
-                                        on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
-                                            states.vec3_prop.x = value_change.value;
-                                        })
-                                        --
-                                        @FeathersNumberInput {
-                                            @sigil_color: tokens::TEXT_INPUT_Y_AXIS,
-                                            @label_text: "Y",
-                                        }
-                                        NumberInputPrecision(2)
-                                        DemoVec3Field::Y
-                                        Node {
-                                            flex_grow: 1.0,
-                                        }
-                                        on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
-                                            states.vec3_prop.y = value_change.value;
-                                        })
-                                        --
-                                        @FeathersNumberInput {
-                                            @sigil_color: tokens::TEXT_INPUT_Z_AXIS,
-                                            @label_text: "Z",
-                                        }
-                                        NumberInputPrecision(2)
-                                        DemoVec3Field::Z
-                                        Node {
-                                            flex_grow: 1.0,
-                                        }
-                                        on(|value_change: On<ValueChange<f32>>, mut states: ResMut<DemoWidgetStates>| {
-                                            states.vec3_prop.z = value_change.value;
-                                        })
-                                    ]
-                                    --
-                                    @label_small("Color property")
-                                    --
-                                    Node {
-                                        display: Display::Flex,
-                                        flex_direction: FlexDirection::Row,
-                                        column_gap: px(6),
-                                        align_items: AlignItems::Center,
-                                        justify_content: JustifyContent::SpaceBetween,
-                                    }
-                                    Children [
-                                        @FeathersNumberInput {
-                                            @sigil_color: tokens::TEXT_INPUT_X_AXIS,
-                                            @label_text: "R",
-                                        }
-                                        InteractionDisabled
-                                        NumberInputPrecision(2)
-                                        HardLimit(NumericRange::F32(0.0..=1.0))
-                                        Node {
-                                            flex_grow: 1.0,
-                                        }
-                                        BorderColor::all(palette::X_AXIS)
-                                        --
-                                        @FeathersNumberInput {
-                                            @sigil_color: tokens::TEXT_INPUT_Y_AXIS,
-                                            @label_text: "G",
-                                        }
-                                        InteractionDisabled
-                                        NumberInputPrecision(2)
-                                        HardLimit(NumericRange::F32(0.0..=1.0))
-                                        Node {
-                                            flex_grow: 1.0,
-                                        }
-                                        --
-                                        @FeathersNumberInput {
-                                            @sigil_color: tokens::TEXT_INPUT_Z_AXIS,
-                                            @label_text: "B",
-                                        }
-                                        InteractionDisabled
-                                        NumberInputPrecision(2)
-                                        HardLimit(NumericRange::F32(0.0..=1.0))
-                                        Node {
-                                            flex_grow: 1.0,
-                                        }
-                                        --
-                                        @FeathersNumberInput {
-                                            @sigil_color: tokens::TEXT_INPUT_W_AXIS,
-                                            @label_text: "A",
-                                        }
-                                        InteractionDisabled
-                                        NumberInputPrecision(2)
-                                        HardLimit(NumericRange::F32(0.0..=1.0))
-                                        Node {
-                                            flex_grow: 1.0,
-                                        }
-                                    ]
                                 ]
                             ]
                         ]
                     ]
-                ]
-            ]
-            --
-            @subpane() Children [
-                @subpane_header() Children [
-                    @caption("List")
-                ]
-                --
-                @subpane_body() Children [
-                    @FeathersListView {
-                        @rows: bsn_list! {
-                            @FeathersListRow Children [ @caption("First World") ]
-                            --
-                            @FeathersListRow Selected Children [ @caption("Second Nature") ]
-                            --
-                            @FeathersListRow Children [ @caption("Third Degree") ]
-                            --
-                            @FeathersListRow InteractionDisabled Children [ @caption("Fourth Wall") ]
-                            --
-                            @FeathersListRow Children [ @caption("Fifth Column") ]
-                            --
-                            @FeathersListRow Children [ @caption("Sixth Sense") ]
-                            --
-                            @FeathersListRow Children [ @caption("Seventh Heaven") ]
-                            --
-                            @FeathersListRow Children [ @caption("Eighth Wonder") ]
-                            --
-                            @FeathersListRow Children [ @caption("Ninth Inning") ]
-                            --
-                            @FeathersListRow Children [ @caption("Tenth Amendment") ]
-                            --
-                            @FeathersListRow Children [ @caption("Eleventh Hour") ]
-                            --
-                            @FeathersListRow Children [ @caption("Twelfth Night") ]
-                        }
-                    }
-                    Node {
-                        max_height: px(130)
-                    }
-                    on(listbox_update_selection)
                 ]
             ]
             --
@@ -1186,101 +1507,8 @@ fn demo_column_2() -> impl Scene {
                     ]
                 ]
             ]
-        ]
-    }
-}
-
-fn demo_column_3() -> impl Scene {
-    bsn! {
-        Node {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Stretch,
-            justify_content: JustifyContent::Start,
-            padding: px(8),
-            row_gap: px(8),
-            width: percent(15),
-            min_width: px(100),
-        }
-        Children [
-            Node {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-            }
-            Children [
-                @label("Armor Tint")
-                --
-                @FeathersColorInput
-                ColorInputValue(palettes::tailwind::AMBER_600)
-                on(color_input_self_update)
-            ]
-            --
-            Node {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-            }
-            Children [
-                @label("Skin Color")
-                --
-                @FeathersColorInput
-                ColorInputValue(palettes::tailwind::BLUE_800)
-                on(color_input_self_update)
-            ]
-            --
-            @subpane() Children [
-                @subpane_header() Children [
-                    @caption("Tree")
-                ]
-                --
-                @subpane_body() Children [
-                    @FeathersTreeView {
-                        @selected: OptionTemplate::Some(#camera_row),
-                        @rows: bsn_list! {
-                            #camera_row
-                            @FeathersTreeItem {
-                                @label: bsn_list! { @caption("Camera") },
-                            }
-                            --
-                            @FeathersTreeItem {
-                                @expandable: true,
-                                @label: bsn_list! { @caption("Scene") },
-                                @children: bsn_list! {
-                                    @FeathersTreeItem {
-                                        @label: bsn_list! { @caption("Ground") },
-                                    }
-                                    --
-                                    @FeathersTreeItem {
-                                        @label: bsn_list! { @caption("Player") },
-                                    }
-                                },
-                            }
-                            Expanded
-                            --
-                            @FeathersTreeItem {
-                                @expandable: true,
-                                @label: bsn_list! { @caption("Assets") },
-                            }
-                            DemoLazyBranch
-                        }
-                    }
-                    Node {
-                        max_height: px(110)
-                    }
-                    on(tree_view_self_update)
-                    on(tree_view_expand_self_update)
-                    on(populate_demo_branch)
-                ]
-            ]
-            --
-            ImageNode {
-                image: "branding/bevy_logo_dark.svg"
-            }
-        ]
-    }
+        },
+    )
 }
 
 fn demo_tab(text: &'static str) -> impl Scene {
@@ -1618,19 +1846,4 @@ fn toggle_demo_dialog(
             commands.entity(dialog).despawn();
         }
     }
-}
-
-fn create_light_theme() -> ThemeProps {
-    let mut theme = create_dark_theme();
-    for v in theme.semantic_base.values_mut() {
-        let lum = 1. - v.luminance();
-        *v = v.with_luminance(lum);
-    }
-    for map in theme.semantic_overrides.values_mut() {
-        for v in map.values_mut() {
-            let lum = 1. - v.luminance();
-            *v = v.with_luminance(lum);
-        }
-    }
-    theme
 }
