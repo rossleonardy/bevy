@@ -8,15 +8,15 @@ use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_scene::{bsn, bsn_list, on, Scene, SceneComponent, SceneList};
 use bevy_text::{FontSourceTemplate, FontWeight};
 use bevy_ui::{
-    px, vh, vw, widget::Text, AlignItems, BorderRadius, BoxShadow, Display, FixedNode,
-    FlexDirection, GlobalZIndex, JustifyContent, Node, OverrideClip, PositionType, UiRect, Val,
+    px, vh, vw, widget::Text, AlignItems, BoxShadow, Display, FixedNode, FlexDirection,
+    GlobalZIndex, JustifyContent, Node, OverrideClip, PositionType, UiRect, Val,
 };
 use bevy_ui_widgets::{
     Activate, Dialog, DialogDragHandle, ModalDialog, ModalDialogBarrier, RequestClose,
 };
 
 use crate::{
-    constants::{fonts, icons, size},
+    constants::{border, font, fonts, icons, radius, space},
     controls::{ButtonVariant, FeathersToolButton},
     display::icon,
     font_styles::InheritableFont,
@@ -74,10 +74,10 @@ impl FeathersDialog {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Stretch,
-                    border_radius: BorderRadius::all(px(4)),
-                    padding: UiRect::all(px(6.0)),
-                    border: UiRect::all(px(1.0)),
-                    row_gap: px(6.0),
+                    border_radius: {radius::M},
+                    padding: {space::M},
+                    border: border::THIN,
+                    row_gap: {space::M},
                     width: {props.width},
                 }
                 ModalDialog
@@ -142,8 +142,8 @@ impl FeathersFloatingDialog {
                 position_type: PositionType::Absolute,
                 left: {props.left},
                 top: {props.top},
-                border_radius: BorderRadius::all(px(4)),
-                border: UiRect::all(px(1.0)),
+                border_radius: {radius::M},
+                border: border::THIN,
                 width: {props.width},
             }
             Dialog
@@ -168,7 +168,7 @@ impl FeathersFloatingDialog {
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::SpaceBetween,
-                    padding: UiRect::all(px(6.0)),
+                    padding: {space::M},
                 }
                 DialogDragHandle
                 InheritableThemeTextColor(tokens::DIALOG_HEADER_TEXT)
@@ -176,7 +176,7 @@ impl FeathersFloatingDialog {
                 Propagate::<ThemeContext>(ThemeContext(SurfaceLevel::Higher))
                 InheritableFont {
                     font: FontSourceTemplate::Families(fonts::SANS),
-                    font_size: size::HEADER_FONT,
+                    font_size: {font::L},
                     weight: FontWeight::BOLD,
                 }
                 Children [
@@ -208,13 +208,13 @@ impl FeathersDialogHeader {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::all(px(6.0)),
+                padding: {space::M},
             }
             Propagate::<ThemeContext>(ThemeContext(SurfaceLevel::Higher))
             ThemeBackgroundColor(tokens::DIALOG_HEADER_BG)
             InheritableFont {
                 font: FontSourceTemplate::Families(fonts::SANS),
-                font_size: size::HEADER_FONT,
+                font_size: {font::L},
                 weight: FontWeight::BOLD,
             }
         }
@@ -254,12 +254,12 @@ impl FeathersDialogBody {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Stretch,
-                padding: UiRect::all(px(6.0)),
+                padding: {space::M},
             }
             Propagate::<ThemeContext>(ThemeContext(SurfaceLevel::Floating))
             InheritableFont {
                 font: FontSourceTemplate::Families(fonts::SANS),
-                font_size: size::MEDIUM_FONT,
+                font_size: {font::M},
                 weight: FontWeight::NORMAL,
             }
         }
@@ -280,13 +280,13 @@ impl FeathersDialogFooter {
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::FlexEnd,
-                column_gap: px(6.0),
-                padding: UiRect::all(px(6.0)),
+                column_gap: {space::M},
+                padding: {space::M},
             }
             Propagate::<ThemeContext>(ThemeContext(SurfaceLevel::Floating))
             InheritableFont {
                 font: FontSourceTemplate::Families(fonts::SANS),
-                font_size: size::MEDIUM_FONT,
+                font_size: {font::M},
                 weight: FontWeight::NORMAL,
             }
         }

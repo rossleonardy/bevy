@@ -4,10 +4,10 @@ use bevy_ecs::prelude::*;
 use bevy_input_focus::tab_navigation::TabGroup;
 use bevy_reflect::Reflect;
 use bevy_scene::prelude::*;
-use bevy_ui::{px, widget::Text, FlexDirection, Node};
+use bevy_ui::{widget::Text, FlexDirection, Node};
 use bevy_ui_widgets::Activate;
 
-use crate::controls::FeathersButton;
+use crate::{constants::space, controls::FeathersButton};
 
 /// A virtual keyboard widget.
 ///
@@ -67,7 +67,7 @@ impl<T: AsRef<str> + Clone + Send + Sync + 'static> VirtualKeyboard<T> {
             bsn! {
                 Node {
                     flex_direction: FlexDirection::Row,
-                    column_gap: px(4),
+                    column_gap: {space::S},
                 }
                 Children [
                     {key_row}
@@ -77,7 +77,7 @@ impl<T: AsRef<str> + Clone + Send + Sync + 'static> VirtualKeyboard<T> {
         bsn! {
             Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: px(4),
+                row_gap: {space::S},
             }
             TabGroup::new(0)
             Children [

@@ -16,13 +16,13 @@ use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_scene::prelude::*;
 use bevy_text::{FontSourceTemplate, FontWeight};
 use bevy_ui::{
-    px, AlignItems, BorderRadius, Checked, Display, FlexDirection, InteractionDisabled,
-    JustifyContent, LayoutConfig, Node, Pressed,
+    px, AlignItems, Checked, Display, FlexDirection, InteractionDisabled, JustifyContent,
+    LayoutConfig, Node, Pressed,
 };
 use bevy_ui_widgets::{ActivateOnPress, RadioButton};
 
 use crate::{
-    constants::{fonts, size},
+    constants::{border, font, fonts, radius, size, space},
     focus::FocusIndicator,
     font_styles::InheritableFont,
     theme::{InheritableThemeTextColor, ThemeBackgroundColor, ThemeBorderColor},
@@ -70,7 +70,7 @@ impl FeathersRadio {
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::Start,
                 align_items: AlignItems::Center,
-                column_gap: px(4),
+                column_gap: {space::S},
             }
             RadioButton
             Hovered
@@ -79,7 +79,7 @@ impl FeathersRadio {
             InheritableThemeTextColor(tokens::RADIO_TEXT)
             InheritableFont {
                 font: FontSourceTemplate::Families(fonts::SANS),
-                font_size: size::MEDIUM_FONT,
+                font_size: {font::M},
                 weight: FontWeight::NORMAL,
             }
             Children [
@@ -89,8 +89,8 @@ impl FeathersRadio {
                     justify_content: JustifyContent::Center,
                     width: size::RADIO_SIZE,
                     height: size::RADIO_SIZE,
-                    border: px(2),
-                    border_radius: BorderRadius::MAX,
+                    border: border::THICK,
+                    border_radius: radius::FULL,
                 }
                 RadioOutline
                 FocusIndicator
@@ -100,8 +100,8 @@ impl FeathersRadio {
                     Node {
                         width: px(12),
                         height: px(12),
-                        border: px(2),
-                        border_radius: BorderRadius::MAX,
+                        border: border::THICK,
+                        border_radius: radius::FULL,
                     }
                     LayoutConfig {
                         use_rounding: false,

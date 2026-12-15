@@ -5,7 +5,7 @@ use bevy_text::{FontSourceTemplate, FontWeight, TextFont};
 use bevy_ui::widget::Text;
 
 use crate::{
-    constants::{fonts, size},
+    constants::{font, fonts},
     theme::{ThemeTextColor, ThemedText},
     tokens,
 };
@@ -24,7 +24,7 @@ pub fn label(text: impl Into<String>) -> impl Scene {
         Text(text)
         TextFont {
             font: FontSourceTemplate::Families(fonts::SANS),
-            font_size: size::MEDIUM_FONT,
+            font_size: {font::M},
             weight: FontWeight::NORMAL,
         }
         PropagateOver<TextFont>
@@ -38,7 +38,7 @@ pub fn label_dim(text: impl Into<String>) -> impl Scene {
         Text(text)
         TextFont {
             font: FontSourceTemplate::Families(fonts::SANS),
-            font_size: size::MEDIUM_FONT,
+            font_size: {font::M},
             weight: FontWeight::NORMAL,
         }
         PropagateOver<TextFont>
@@ -52,7 +52,7 @@ pub fn label_small(text: impl Into<String>) -> impl Scene {
         Text(text)
         TextFont {
             font: FontSourceTemplate::Families(fonts::SANS),
-            font_size: size::EXTRA_SMALL_FONT,
+            font_size: font::XS,
             weight: FontWeight::NORMAL,
         }
         PropagateOver<TextFont>
