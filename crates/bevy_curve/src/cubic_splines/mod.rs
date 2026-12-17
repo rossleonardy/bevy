@@ -1142,20 +1142,53 @@ impl CubicSegment<Vec2> {
         self.find_y_given_x(x)
     }
 
-    /// Find the `y` value of the curve at the given `x` value using the Newton-Raphson method.
+    /// Find the `y` value of the curve at the given `x` value using safeguarded Newton-Raphson
+    /// with a bisection fallback for steep or zero-slope regions.
     #[inline]
     fn find_y_given_x(&self, x: f32) -> f32 {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
         let mut t_guess = x;
         let mut pos_guess = Vec2::ZERO;
         for _ in 0..Self::MAX_ITERS {
             pos_guess = self.position(t_guess);
             let error = pos_guess.x - x;
             if ops::abs(error) <= Self::MAX_ERROR {
+                return pos_guess.y;
+            }
+            if error < 0.0 {
+                lo = t_guess;
+            } else {
+                hi = t_guess;
+            }
+            // Using Newton's method, use the tangent line to estimate a better guess value,
+            // falling back to bisection if the tangent is nearly vertical or leaves `(lo, hi)`.
+            let slope = self.velocity(t_guess).x; // dx/dt
+            let next = if ops::abs(slope) > 1e-6 {
+                t_guess - error / slope
+            } else {
+                0.5 * (lo + hi)
+            };
+            t_guess = if next > lo && next < hi {
+                next
+            } else {
+                0.5 * (lo + hi)
+            };
+        }
+        // Finish with bisection if Newton-Raphson did not converge within `MAX_ITERS`
+        // (e.g. near inflection points where `dx/dt == 0`).
+        for _ in 0..20 {
+            pos_guess = self.position(t_guess);
+            let error = pos_guess.x - x;
+            if ops::abs(error) <= Self::MAX_ERROR || (hi - lo) <= Self::MAX_ERROR {
                 break;
             }
-            // Using Newton's method, use the tangent line to estimate a better guess value.
-            let slope = self.velocity(t_guess).x; // dx/dt
-            t_guess -= error / slope;
+            if error < 0.0 {
+                lo = t_guess;
+            } else {
+                hi = t_guess;
+            }
+            t_guess = 0.5 * (lo + hi);
         }
         pos_guess.y
     }
@@ -1699,6 +1732,32 @@ mod tests {
         assert_eq!(bezier.ease(0.5), 0.5); // true due to symmetry
         assert!(bezier.ease(0.8) > 0.8); // tests curve
         assert_eq!(bezier.ease(1.0), 1.0);
+    }
+
+    /// Curves with zero horizontal derivative (`dx/dt == 0`) must still converge cleanly without
+    /// diverging or returning `NaN`.
+    #[test]
+    fn easing_zero_slope_converges() {
+        // `dx/dt == 0` at `t = 0.5`
+        let inflection = CubicSegment::new_bezier_easing([1.0, 0.0], [0.0, 1.0]);
+        for i in 0..=100 {
+            let x = i as f32 / 100.0;
+            let y = inflection.ease(x);
+            assert!(y.is_finite(), "non-finite ease({x}) = {y}");
+            assert!(
+                (0.0..=1.0).contains(&y),
+                "unexpected out-of-range ease({x}) = {y}"
+            );
+        }
+        let near_mid = inflection.ease(0.501);
+        assert!(near_mid > 0.5 && near_mid < 0.65, "near_mid = {near_mid}");
+
+        // `x(t) = t^3`, so `dx/dt == 0` at `t = 0`
+        let cubic_x = CubicSegment::new_bezier_easing([0.0, 0.5], [0.0, 1.0]);
+        let y = cubic_x.ease(0.001);
+        assert!(y.is_finite());
+        // At x = 0.001, t = 0.1, y(0.1) = 3*(0.81)*(0.1)*0.5 + 3*(0.9)*(0.01)*1.0 + 0.001 = 0.1495
+        assert!(ops::abs(y - 0.1495) < 1e-3, "got {y}");
     }
 
     /// A curve that forms an upside-down "U", that should extend below 0.0. Useful for animations
